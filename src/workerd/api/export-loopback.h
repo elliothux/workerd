@@ -192,8 +192,13 @@ class LoopbackDurableObjectNamespace: public DurableObjectNamespace {
       kj::Own<ActorIdFactory> idFactory,
       ActorCallRetriesAllowed actorCallRetriesAllowed,
       jsg::Ref<LoopbackDurableObjectClass> loopbackClass,
-      Persistent persistent)
-      : DurableObjectNamespace(nsChannel, kj::mv(idFactory), actorCallRetriesAllowed, persistent),
+      Persistent persistent,
+      kj::Maybe<UserDefinedRetryPolicy> userDefinedRetryPolicy = kj::none)
+      : DurableObjectNamespace(nsChannel,
+            kj::mv(idFactory),
+            actorCallRetriesAllowed,
+            persistent,
+            userDefinedRetryPolicy),
         loopbackClass(kj::mv(loopbackClass)) {}
 
   // getClass() accessor for use from C++ only.

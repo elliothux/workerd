@@ -11,6 +11,7 @@
 #include <workerd/io/access-info.h>
 #include <workerd/io/actor-id.h>
 #include <workerd/io/async-trace.h>
+#include <workerd/io/dynamic-worker-limiter.h>
 #include <workerd/io/external-pusher.h>
 #include <workerd/io/io-channels.h>
 #include <workerd/io/io-gate.h>
@@ -144,7 +145,8 @@ class IoContext_IncomingRequest final: public kj::PtrTarget {
       kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
       kj::Maybe<kj::Own<AccessInfo>> accessInfo = kj::none,
       kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory = kj::none,
-      kj::Maybe<kj::String> clientAddress = kj::none);
+      kj::Maybe<kj::String> clientAddress = kj::none,
+      kj::Array<kj::Rc<IoChannelFactory::SubrequestChannel>> dynamicWorkerTails = {});
   KJ_DISALLOW_COPY_AND_MOVE(IoContext_IncomingRequest);
 
   kj::Weak<IoContext_IncomingRequest> addWeak() {
@@ -290,6 +292,7 @@ class IoContext_IncomingRequest final: public kj::PtrTarget {
   kj::Rc<IoChannelFactory> ioChannelFactory;
   kj::Maybe<kj::Own<AccessInfo>> accessInfo;
   kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory;
+  kj::Array<kj::Rc<IoChannelFactory::SubrequestChannel>> dynamicWorkerTails;
 
   // Root user trace span for this request. Populated during delivered() via
   // BaseTracer::makeUserRequestSpan(); otherwise a null SpanParent. The tracer it references
@@ -406,6 +409,15 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
       return tracker.create(AsyncKind::JS_TO_KJ, "awaitJs"_kj);
     }
     return {};
+  }
+
+  // Shared by every loader binding used in this caller context.
+  kj::Rc<DynamicWorkerLimiter> getDynamicWorkerLimiter();
+
+  // Follow the current incoming request, including the existing shared-IoContext actor rules.
+  kj::Array<kj::Rc<IoChannelFactory::SubrequestChannel>> getDynamicWorkerTails() {
+    if (incomingRequests.empty()) return {};
+    return KJ_MAP(tail, getCurrentIncomingRequest().dynamicWorkerTails) { return tail.addRef(); };
   }
 
   // Gets the actor, throwing if there isn't one.
@@ -990,6 +1002,13 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // drain() waits until all such promises have completed.
   void addWaitUntil(kj::Promise<void> promise);
 
+  // Register an explicit JavaScript waitUntil task, preserving its original promise for the
+  // config-owned observer in the current async frame.
+  void addWaitUntil(jsg::Lock& js, jsg::Promise<void> promise);
+
+  // The observer key belongs to this I/O context; it is not visible to tenant modules.
+  kj::Arc<jsg::AsyncContextFrame::StorageKey> getWaitUntilObserverKey();
+
   // Returns the status of waitUntil promises. If a promise fails, this sets the status to the
   // one corresponding to the exception type.
   EventOutcome waitUntilStatus() const {
@@ -1461,6 +1480,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   kj::Own<const Worker> worker;
   kj::Maybe<Worker::Actor&> actor;
   kj::Own<LimitEnforcer> limitEnforcer;
+  kj::Maybe<kj::Rc<DynamicWorkerLimiter>> dynamicWorkerLimiter;
 
   // Declared before the task sets and owned objects so it is destroyed after them: async resources
   // they hold report their destruction before the tracker closes.
@@ -1526,6 +1546,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   kj::Date observeTime(kj::Date time);
   InputGate::Lock finishCriticalSection(InputGate::CriticalSection& section);
 
+  kj::Maybe<kj::Arc<jsg::AsyncContextFrame::StorageKey>> waitUntilObserverKey;
   kj::TaskSet waitUntilTasks;
   EventOutcome waitUntilStatusValue = EventOutcome::OK;
 
@@ -2286,7 +2307,11 @@ auto IoContext::makeReentryCallbackImpl(Func func, kj::Own<void> attachment) {
     JSG_REQUIRE(!ctx.reentryDisabled, Error, "The Durable Object is hibernating.");
 
     if constexpr (topUp == TOP_UP) {
-      ctx.getLimitEnforcer().topUpActor();
+      // A transient RPC callback can re-enter a stateless invocation. Only actor events
+      // replenish request limits; stateless re-entry shares the existing invocation budget.
+      if (ctx.getActor() != kj::none) {
+        ctx.getLimitEnforcer().topUpActor();
+      }
     }
 
     return ctx.canceler.wrap(ctx.run(

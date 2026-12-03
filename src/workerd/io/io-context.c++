@@ -27,6 +27,13 @@ namespace workerd {
 
 static thread_local IoContext* threadLocalRequest = nullptr;
 
+kj::Rc<DynamicWorkerLimiter> IoContext::getDynamicWorkerLimiter() {
+  if (dynamicWorkerLimiter == kj::none) {
+    dynamicWorkerLimiter = kj::rc<DynamicWorkerLimiter>(actor == kj::none ? 4 : 10);
+  }
+  return KJ_ASSERT_NONNULL(dynamicWorkerLimiter).addRef();
+}
+
 SuppressIoContextScope::SuppressIoContextScope(): cached(threadLocalRequest) {
   threadLocalRequest = nullptr;
 }
@@ -302,7 +309,8 @@ IoContext::IncomingRequest::IoContext_IncomingRequest(kj::Own<IoContext> context
     kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
     kj::Maybe<kj::Own<AccessInfo>> accessInfo,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
-    kj::Maybe<kj::String> clientAddress)
+    kj::Maybe<kj::String> clientAddress,
+    kj::Array<kj::Rc<IoChannelFactory::SubrequestChannel>> dynamicWorkerTails)
     : clientAddress(kj::mv(clientAddress)),
       context(kj::mv(contextParam)),
       metrics(kj::mv(metricsParam)),
@@ -310,6 +318,7 @@ IoContext::IncomingRequest::IoContext_IncomingRequest(kj::Own<IoContext> context
       ioChannelFactory(kj::mv(ioChannelFactoryParam)),
       accessInfo(kj::mv(accessInfo)),
       selfTokenFactory(kj::mv(selfTokenFactory)),
+      dynamicWorkerTails(kj::mv(dynamicWorkerTails)),
       maybeTriggerInvocationSpan(kj::mv(maybeTriggerInvocationSpan)) {}
 
 tracing::InvocationSpanContext& IoContext::IncomingRequest::getInvocationSpanContext() {
@@ -832,6 +841,27 @@ void IoContext::addTask(kj::Promise<void> promise) {
   }
 
   tasks.add(kj::mv(promise));
+}
+
+kj::Arc<jsg::AsyncContextFrame::StorageKey> IoContext::getWaitUntilObserverKey() {
+  if (waitUntilObserverKey == kj::none) {
+    waitUntilObserverKey = kj::arc<jsg::AsyncContextFrame::StorageKey>();
+  }
+  return KJ_ASSERT_NONNULL(waitUntilObserverKey).addRef();
+}
+
+void IoContext::addWaitUntil(jsg::Lock& js, jsg::Promise<void> promise) {
+  addWaitUntil(awaitJs(js, promise.whenResolved(js)));
+  KJ_IF_SOME(key, waitUntilObserverKey) {
+    KJ_IF_SOME(frame, jsg::AsyncContextFrame::current(js)) {
+      KJ_IF_SOME(value, frame.get(*key)) {
+        auto observer =
+            JSG_REQUIRE_NONNULL(jsg::JsValue(value.getHandle(js)).tryCast<jsg::JsFunction>(),
+                TypeError, "Invalid waitUntil observer");
+        observer.callNoReceiver(js, jsg::JsValue(promise.consumeHandle(js)));
+      }
+    }
+  }
 }
 
 void IoContext::addWaitUntil(kj::Promise<void> promise) {
@@ -1534,6 +1564,7 @@ kj::Own<WorkerInterface> IoContext::getSubrequestChannelImpl(uint channel,
     .parentSpan = tracing.getInternalSpanParent(),
     .userSpanParent = kj::mv(propagatedUserSpanParent),
     .featureFlagsForFl = worker->getIsolate().getFeatureFlagsForFl().clone(),
+    .dynamicWorkerTails = getDynamicWorkerTails(),
   };
 
   auto client = channelFactory.startSubrequest(channel, kj::mv(metadata));

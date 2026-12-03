@@ -27,6 +27,11 @@ bazel_dep(name = "brotli", version = "1.2.1")
 # capnp-cpp
 http.archive(
     name = "capnp-cpp",
+    patch_strip = 1,
+    patches = [
+        "//:patches/capnp/0001-Honor-HTTP-1.0-default-connection-close.patch",
+        "//:patches/capnp/0002-Test-HTTP-1.0-connection-persistence.patch",
+    ],
     sha256 = "660da4055c38e84e804a3d8ee90528ec904644cedd79eab496edbcff04883da8",
     strip_prefix = "capnproto-capnproto-9f028f9/c++",
     type = "tgz",

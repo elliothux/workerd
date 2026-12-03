@@ -4,6 +4,7 @@
 
 #include <workerd/api/actor-state.h>
 #include <workerd/api/global-scope.h>
+#include <workerd/api/js-readable-stream.h>
 #include <workerd/api/sockets.h>
 #include <workerd/api/worker-rpc.h>
 #include <workerd/io/features.h>
@@ -321,7 +322,8 @@ DeserializeResult deserializeJsValue(jsg::Lock& js,
 // an object) which disposes all stubs therein.
 jsg::JsValue deserializeRpcReturnValue(jsg::Lock& js,
     rpc::JsRpcTarget::CallResults::Reader callResults,
-    kj::Maybe<TraceContextParent> originatingCall) {
+    kj::Maybe<TraceContextParent> originatingCall,
+    JsRpcResultKind resultKind) {
   auto [value, disposalGroup] =
       deserializeJsValue(js, callResults.getResult(), kj::mv(originatingCall), "RPC result");
 
@@ -332,6 +334,14 @@ jsg::JsValue deserializeRpcReturnValue(jsg::Lock& js,
   if (callResults.getHasDisposer()) {
     disposalGroup->setCallPipeline(
         IoContext::current().addObject(kj::heap(callResults.getCallPipeline())));
+  }
+
+  if (resultKind == JsRpcResultKind::PRIVATE_DATA ||
+      resultKind == JsRpcResultKind::PRIVATE_STREAM) {
+    // These control producers return data or a stream, never nested RPC capabilities/disposers.
+    JSG_REQUIRE(disposalGroup->empty() && !callResults.getHasDisposer(), TypeError,
+        "SERVICE_BINDING_DENIED");
+    return value;
   }
 
   KJ_IF_SOME(obj, value.tryCast<jsg::JsObject>()) {
@@ -389,6 +399,55 @@ void tryCallDisposeMethod(jsg::Lock& js, jsg::JsValue value) {
       }
     }
   });
+}
+
+// A private result is never a thenable pipeline or a tenant RPC payload.
+void protectInternalRpcResult(jsg::Lock& js, jsg::JsValue value, JsRpcResultKind kind) {
+  if (kind == JsRpcResultKind::PUBLIC) return;
+  auto object = value.tryCast<jsg::JsObject>();
+  if (kind == JsRpcResultKind::PRIVATE_STUB) {
+    JSG_REQUIRE(
+        object != kj::none && KJ_ASSERT_NONNULL(object).tryUnwrapAs<JsRpcStub>(js) != kj::none,
+        TypeError, "SERVICE_BINDING_DENIED");
+  } else if (kind == JsRpcResultKind::PRIVATE_STREAM) {
+    JSG_REQUIRE(
+        JsReadableStream::tryUnwrap(js, value) != kj::none, TypeError, "SERVICE_BINDING_DENIED");
+  } else {
+    if (object == kj::none) return;
+    JSG_REQUIRE(!value.isFunction() &&
+            KJ_ASSERT_NONNULL(object).tryUnwrapAs<JsRpcPromise>(js) == kj::none &&
+            KJ_ASSERT_NONNULL(object).tryUnwrapAs<JsRpcProperty>(js) == kj::none &&
+            KJ_ASSERT_NONNULL(object).tryUnwrapAs<JsRpcStub>(js) == kj::none,
+        TypeError, "SERVICE_BINDING_DENIED");
+  }
+  v8::Local<v8::Object> receiver = KJ_ASSERT_NONNULL(object);
+  JSG_REQUIRE(!receiver->IsProxy(), TypeError, "SERVICE_BINDING_DENIED");
+  auto attributes =
+      static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete | v8::DontEnum);
+  v8::Local<v8::String> thenName = js.str("then"_kj);
+  v8::Local<v8::Value> undefined = js.undefined();
+  JSG_REQUIRE(
+      jsg::check(receiver->DefineOwnProperty(js.v8Context(), thenName, undefined, attributes)),
+      TypeError, "SERVICE_BINDING_DENIED");
+}
+
+void disposeInternalRpcResult(jsg::Lock& js, jsg::JsValue value, JsRpcResultKind kind) {
+  KJ_IF_SOME(object, value.tryCast<jsg::JsObject>()) {
+    KJ_IF_SOME(stub, object.tryUnwrapAs<JsRpcStub>(js)) {
+      stub->disposeForJs(js);
+      return;
+    }
+    if (kind == JsRpcResultKind::PRIVATE_STREAM) {
+      auto stream = JSG_REQUIRE_NONNULL(
+          JsReadableStream::tryUnwrap(js, value), TypeError, "SERVICE_BINDING_DENIED");
+      stream.forceCancel(js, kj::none).markAsHandled(js);
+      return;
+    }
+    JSG_REQUIRE(object.tryUnwrapAs<JsRpcPromise>(js) == kj::none &&
+            object.tryUnwrapAs<JsRpcProperty>(js) == kj::none,
+        TypeError, "SERVICE_BINDING_DENIED");
+    // Plain deserialized data has no native disposer; never read its Symbol properties.
+  }
 }
 
 kj::Maybe<IoOwn<TraceContextParent>> ownOriginatingCall(
@@ -636,6 +695,46 @@ class JsRpcCallRetryState final: public kj::Refcounted {
   bool committed = false;
 };
 
+namespace {
+
+jsg::JsRef<jsg::JsPromise> policyPromise(
+    jsg::Lock& js, jsg::JsValue value, kj::Maybe<JsRpcClientProvider&> owner = kj::none) {
+  return js.tryCatch([&]() {
+    KJ_IF_SOME(context, owner) {
+      context.checkRpcPolicyContext();
+    }
+    auto resolver = jsg::check(v8::Promise::Resolver::New(js.v8Context()));
+    jsg::check(resolver->Resolve(js.v8Context(), value));
+    return jsg::JsRef<jsg::JsPromise>(js, jsg::JsPromise(resolver->GetPromise()));
+  }, [&](jsg::Value error) {
+    return jsg::JsRef<jsg::JsPromise>(js, js.rejectedJsPromise(jsg::JsValue(error.getHandle(js))));
+  });
+}
+
+}  // namespace
+
+JsRpcPromise::JsRpcPromise(jsg::Lock& js, jsg::JsValue policy)
+    : inner(policyPromise(js, policy)),
+      weakRef(kj::atomicRefcounted<WeakRef>()),
+      state(
+          PrivatePolicy{jsg::Value(js.v8Isolate, policy), IoContext::current().addObject(*this)}) {
+  weakRef->ref = *this;
+}
+
+jsg::Ref<JsRpcPromise> JsRpcPromise::fromPolicy(jsg::Lock& js, jsg::JsValue policy) {
+  const auto& handler = KJ_REQUIRE_NONNULL(js.tryGetTypeHandler<jsg::Ref<JsRpcPromise>>());
+  KJ_IF_SOME(promise, handler.tryUnwrap(js, policy)) {
+    return kj::mv(promise);
+  }
+  return js.alloc<JsRpcPromise>(js, policy);
+}
+
+void JsRpcPromise::checkRpcPolicyContext() {
+  KJ_IF_SOME(policy, state.tryGet<PrivatePolicy>()) {
+    *policy.ctxCheck;
+  }
+}
+
 JsRpcPromise::JsRpcPromise(jsg::JsRef<jsg::JsPromise> inner,
     kj::Own<WeakRef> weakRefParam,
     PendingPipeline pipeline,
@@ -659,6 +758,7 @@ JsRpcPromise::~JsRpcPromise() noexcept(false) {
 }
 
 void JsRpcPromise::resolve(jsg::Lock& js, jsg::JsValue result) {
+  protectInternalRpcResult(js, result, weakRef->resultKind);
   if (state.is<Pending>()) {
     bool isStub = false;
     KJ_IF_SOME(object, result.tryCast<jsg::JsObject>()) {
@@ -675,7 +775,10 @@ void JsRpcPromise::resolve(jsg::Lock& js, jsg::JsValue result) {
     };
   } else {
     // We'd better dispose this.
-    tryCallDisposeMethod(js, result);
+    if (weakRef->disposeNativeResult)
+      disposeInternalRpcResult(js, result, weakRef->resultKind);
+    else
+      tryCallDisposeMethod(js, result);
   }
 }
 
@@ -692,7 +795,19 @@ void JsRpcPromise::setOriginatingCall(kj::Maybe<TraceContextParent> value) {
   originatingCall = ownOriginatingCall(kj::mv(value));
 }
 
+void JsRpcPromise::disposeForInternalTransport(jsg::Lock& js) {
+  JSG_REQUIRE(!state.is<PrivatePolicy>(), TypeError, "SERVICE_BINDING_DENIED");
+  weakRef->disposeNativeResult = true;
+  dispose(js);
+}
+
 void JsRpcPromise::dispose(jsg::Lock& js) {
+  KJ_DEFER({
+    weakRef->disposed = true;
+    state = Disposed();
+    originatingCall = kj::none;
+    actorTargetRetryability = kj::none;
+  });
   KJ_SWITCH_ONEOF(state) {
     KJ_CASE_ONEOF(pending, Pending) {
       KJ_IF_SOME(canceler, pending.callCanceler) {
@@ -711,16 +826,21 @@ void JsRpcPromise::dispose(jsg::Lock& js) {
     }
     KJ_CASE_ONEOF(resolved, Resolved) {
       // Disposing the promise implies disposing the final result.
-      tryCallDisposeMethod(js, jsg::JsValue(resolved.result.getHandle(js)));
+      auto result = jsg::JsValue(resolved.result.getHandle(js));
+      if (weakRef->disposeNativeResult) {
+        disposeInternalRpcResult(js, result, weakRef->resultKind);
+      } else {
+        tryCallDisposeMethod(js, result);
+      }
     }
     KJ_CASE_ONEOF(rejected, Rejected) {}
     KJ_CASE_ONEOF(disposed, Disposed) {}
+    KJ_CASE_ONEOF(policy, PrivatePolicy) {
+      auto value = jsg::JsValue(policy.value.getHandle(js));
+      state = Disposed();
+      tryCallDisposeMethod(js, value);
+    }
   }
-
-  state = Disposed();
-  weakRef->disposed = true;
-  originatingCall = kj::none;
-  actorTargetRetryability = kj::none;
 }
 
 // See comment at call site for explanation.
@@ -807,6 +927,9 @@ JsRpcClientProvider::ClientForOneCall JsRpcPromise::getClientForOneCall(
     KJ_CASE_ONEOF(disposed, Disposed) {
       return {.client = JSG_KJ_EXCEPTION(FAILED, Error, "RPC promise used after being disposed.")};
     }
+    KJ_CASE_ONEOF(policy, PrivatePolicy) {
+      JSG_FAIL_REQUIRE(Error, "RPC private policy cannot expose a raw capability.");
+    }
   }
   KJ_UNREACHABLE;
 }
@@ -822,7 +945,15 @@ void JsRpcProperty::appendPath(kj::Vector<kj::StringPtr>& path) {
 
 JsRpcClientProvider::ClientForOneCall JsRpcProperty::getClientForOneCall(
     jsg::Lock& js, kj::Maybe<ActorCallRetryState::Attempt> actorCallAttempt) {
+  JSG_REQUIRE(policy == kj::none, Error, "RPC private policy cannot expose a raw capability.");
   return parent->getClientForOneCall(js, kj::mv(actorCallAttempt));
+}
+
+jsg::JsValue newRpcPolicyProperty(
+    jsg::Lock& js, jsg::Ref<JsRpcClientProvider> parent, kj::String name, jsg::JsValue policy) {
+  const auto& handler = KJ_REQUIRE_NONNULL(js.tryGetTypeHandler<jsg::Ref<JsRpcProperty>>());
+  return jsg::JsValue(
+      handler.wrap(js, js.alloc<JsRpcProperty>(js, kj::mv(parent), kj::mv(name), policy)));
 }
 
 namespace {
@@ -863,6 +994,30 @@ struct JsRpcPromiseAndPipeline {
     KJ_UNREACHABLE;
   }
 };
+
+JsRpcPromiseAndPipeline rejectedRpcCall(jsg::Lock& js, jsg::Value error) {
+  auto jsError = jsg::JsValue(error.getHandle(js));
+  auto pipeline = capnp::newBrokenPipeline(js.exceptionToKj(jsError));
+  return {.promise = js.rejectedJsPromise(jsError),
+    .weakRef = kj::atomicRefcounted<JsRpcPromise::WeakRef>(),
+    .pipeline =
+        rpc::JsRpcTarget::CallResults::Pipeline(capnp::AnyPointer::Pipeline(kj::mv(pipeline)))};
+}
+
+jsg::Ref<JsRpcPromise> callRpcPolicy(jsg::Lock& js,
+    JsRpcClientProvider& owner,
+    jsg::JsValue value,
+    const v8::FunctionCallbackInfo<v8::Value>& args) {
+  return js.tryCatch([&]() {
+    owner.checkRpcPolicyContext();
+    auto fn = JSG_REQUIRE_NONNULL(
+        value.tryCast<jsg::JsFunction>(), TypeError, "RPC target is not callable.");
+    v8::LocalVector<v8::Value> values(js.v8Isolate);
+    values.reserve(args.Length());
+    for (int i = 0; i < args.Length(); ++i) values.push_back(args[i]);
+    return JsRpcPromise::fromPolicy(js, fn.call(js, js.undefined(), values));
+  }, [&](jsg::Value error) { return rejectedRpcCall(js, kj::mv(error)).asJsRpcPromise(js); });
+}
 
 static void setJsRpcCallSpanTags(TraceContext& span,
     JsRpcClientProvider& parent,
@@ -1220,7 +1375,8 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
     jsg::Ref<JsRpcClientProvider> parent,
     kj::Maybe<const kj::String&> name,
     // If `maybeArgs` is provided, this is a call, otherwise it is a property access.
-    kj::Maybe<const v8::FunctionCallbackInfo<v8::Value>&> maybeArgs) {
+    kj::Maybe<const v8::FunctionCallbackInfo<v8::Value>&> maybeArgs,
+    JsRpcResultKind resultKind) {
   // Note: We used to enforce that RPC methods had to be called with the correct `this`. That is,
   // we prevented people from doing:
   //
@@ -1371,6 +1527,7 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
       // the final promise to give it. To resolve the cycle, we only create a JsRpcPromise::WeakRef
       // here, which is filled in later on to point at the JsRpcPromise, if and when one is created.
       auto weakRef = kj::atomicRefcounted<JsRpcPromise::WeakRef>();
+      weakRef->resultKind = resultKind;
 
       // Capture this call's span parents (adds refs, doesn't consume the span) so that calls
       // pipelined on the returned promise nest under it, mirroring the stub handling below. Only
@@ -1431,12 +1588,18 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
         // follow-up calls on those stubs nest under it (only when traced).
         auto originatingCall = jsRpcCallSpan.getSpanParentsIfObserved();
         auto jsResult = deserializeRpcReturnValue(js, response,
-            originatingCall.map([](TraceContextParent& value) { return value.addRef(); }));
+            originatingCall.map([](TraceContextParent& value) { return value.addRef(); }),
+            weakRef->resultKind);
+
+        protectInternalRpcResult(js, jsResult, weakRef->resultKind);
 
         if (weakRef->disposed) {
           // The promise was explicitly disposed before it even resolved. This means we must dispose
           // the returned object as well.
-          tryCallDisposeMethod(js, jsResult);
+          if (weakRef->disposeNativeResult)
+            disposeInternalRpcResult(js, jsResult, weakRef->resultKind);
+          else
+            tryCallDisposeMethod(js, jsResult);
         } else {
           KJ_IF_SOME(r, weakRef->ref) {
             r.setOriginatingCall(kj::mv(originatingCall));
@@ -1520,12 +1683,7 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
     }, [&](jsg::Value error) -> JsRpcPromiseAndPipeline {
       // Probably a serialization error. Need to convert to an async error since we never throw
       // synchronously from async functions.
-      auto jsError = jsg::JsValue(error.getHandle(js));
-      auto pipeline = capnp::newBrokenPipeline(js.exceptionToKj(jsError));
-      return {.promise = js.rejectedJsPromise(jsError),
-        .weakRef = kj::atomicRefcounted<JsRpcPromise::WeakRef>(),
-        .pipeline =
-            rpc::JsRpcTarget::CallResults::Pipeline(capnp::AnyPointer::Pipeline(kj::mv(pipeline)))};
+      return rejectedRpcCall(js, kj::mv(error));
     });
   } catch (jsg::JsExceptionThrown&) {
     // This must be a termination exception, or we would have caught it above.
@@ -1547,20 +1705,28 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
 
 jsg::Ref<JsRpcPromise> JsRpcProperty::call(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::Lock& js = jsg::Lock::from(args.GetIsolate());
+  KJ_IF_SOME(value, policy) {
+    return callRpcPolicy(js, *this, jsg::JsValue(value.getHandle(js)), args);
+  }
 
-  return callImpl(js, parent.addRef(), name, args).asJsRpcPromise(js);
+  return callImpl(js, parent.addRef(), name, args, resultKind).asJsRpcPromise(js);
 }
 
 jsg::Ref<JsRpcPromise> JsRpcStub::call(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::Lock& js = jsg::Lock::from(args.GetIsolate());
-
-  return callImpl(js, JSG_THIS, kj::none, args).asJsRpcPromise(js);
+  KJ_IF_SOME(policy, servicePolicy) {
+    return callRpcPolicy(js, *this, jsg::JsValue(policy.getHandle(js)), args);
+  }
+  return callImpl(js, JSG_THIS, kj::none, args, JsRpcResultKind::PUBLIC).asJsRpcPromise(js);
 }
 
 jsg::Ref<JsRpcPromise> JsRpcPromise::call(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::Lock& js = jsg::Lock::from(args.GetIsolate());
+  KJ_IF_SOME(policy, state.tryGet<PrivatePolicy>()) {
+    return callRpcPolicy(js, *this, jsg::JsValue(policy.value.getHandle(js)), args);
+  }
 
-  return callImpl(js, JSG_THIS, kj::none, args).asJsRpcPromise(js);
+  return callImpl(js, JSG_THIS, kj::none, args, JsRpcResultKind::PUBLIC).asJsRpcPromise(js);
 }
 
 namespace {
@@ -1600,19 +1766,31 @@ jsg::JsValue finallyImpl(
 jsg::JsValue JsRpcProperty::then(jsg::Lock& js,
     v8::Local<v8::Function> handler,
     jsg::Optional<v8::Local<v8::Function>> errorHandler) {
-  auto promise = callImpl(js, parent.addRef(), name, kj::none).promise;
+  KJ_IF_SOME(value, policy) {
+    return thenImpl(js, policyPromise(js, jsg::JsValue(value.getHandle(js)), *this).getHandle(js),
+        handler, errorHandler);
+  }
+  auto promise = callImpl(js, parent.addRef(), name, kj::none, resultKind).promise;
 
   return thenImpl(js, promise, handler, errorHandler);
 }
 
 jsg::JsValue JsRpcProperty::catch_(jsg::Lock& js, v8::Local<v8::Function> errorHandler) {
-  auto promise = callImpl(js, parent.addRef(), name, kj::none).promise;
+  KJ_IF_SOME(value, policy) {
+    return catchImpl(js, policyPromise(js, jsg::JsValue(value.getHandle(js)), *this).getHandle(js),
+        errorHandler);
+  }
+  auto promise = callImpl(js, parent.addRef(), name, kj::none, resultKind).promise;
 
   return catchImpl(js, promise, errorHandler);
 }
 
 jsg::JsValue JsRpcProperty::finally(jsg::Lock& js, v8::Local<v8::Function> onFinally) {
-  auto promise = callImpl(js, parent.addRef(), name, kj::none).promise;
+  KJ_IF_SOME(value, policy) {
+    return finallyImpl(
+        js, policyPromise(js, jsg::JsValue(value.getHandle(js)), *this).getHandle(js), onFinally);
+  }
+  auto promise = callImpl(js, parent.addRef(), name, kj::none, resultKind).promise;
 
   return finallyImpl(js, promise, onFinally);
 }
@@ -1634,10 +1812,23 @@ jsg::JsValue JsRpcPromise::finally(jsg::Lock& js, v8::Local<v8::Function> onFina
 kj::Maybe<jsg::Ref<JsRpcProperty>> JsRpcProperty::getProperty(jsg::Lock& js, kj::String name) {
   JSG_REQUIRE(depth < MAX_PROPERTY_DEPTH, TypeError,
       "RPC pipelined property path is too deep (max ", MAX_PROPERTY_DEPTH, ").");
+  KJ_IF_SOME(value, policy) {
+    auto object = JSG_REQUIRE_NONNULL(jsg::JsValue(value.getHandle(js)).tryCast<jsg::JsObject>(),
+        TypeError, "Can't pipeline on RPC that did not return an object.");
+    auto child = object.get(js, name);
+    return js.alloc<JsRpcProperty>(js, JSG_THIS, kj::mv(name), child, depth + 1);
+  }
   return js.alloc<JsRpcProperty>(JSG_THIS, kj::mv(name), depth + 1);
 }
 
 kj::Maybe<jsg::Ref<JsRpcProperty>> JsRpcPromise::getProperty(jsg::Lock& js, kj::String name) {
+  KJ_IF_SOME(policy, state.tryGet<PrivatePolicy>()) {
+    auto object =
+        JSG_REQUIRE_NONNULL(jsg::JsValue(policy.value.getHandle(js)).tryCast<jsg::JsObject>(),
+            TypeError, "Can't pipeline on RPC that did not return an object.");
+    auto child = object.get(js, name);
+    return js.alloc<JsRpcProperty>(js, JSG_THIS, kj::mv(name), child);
+  }
   return js.alloc<JsRpcProperty>(JSG_THIS, kj::mv(name));
 }
 
@@ -1787,6 +1978,17 @@ JsRpcClientProvider::ClientForOneCall JsRpcStub::getClientForOneCall(
 }
 
 jsg::Ref<JsRpcStub> JsRpcStub::dup(jsg::Lock& js) {
+  KJ_IF_SOME(policy, servicePolicy) {
+    checkRpcPolicyContext();
+    auto receiver = policy.getHandle(js);
+    auto fn = JSG_REQUIRE_NONNULL(
+        receiver.get(js, "dup"_kj).tryCast<jsg::JsFunction>(), Error, "SERVICE_BINDING_DENIED");
+    auto duplicate = JSG_REQUIRE_NONNULL(
+        fn.call(js, receiver).tryCast<jsg::JsObject>(), Error, "SERVICE_BINDING_DENIED");
+    auto result = JsRpcStub::constructor(js, duplicate);
+    result->setServicePolicy(js, duplicate);
+    return result;
+  }
   // Reading and re-owning the parent both need the originating IoContext, which the
   // channel-number-only branch below may lack. Such stubs never carry an originating call.
   auto callParent = ownOriginatingCall(
@@ -1814,7 +2016,15 @@ jsg::Ref<JsRpcStub> JsRpcStub::dup(jsg::Lock& js) {
   }
 }
 
+void JsRpcStub::checkRpcPolicyContext() {
+  JSG_REQUIRE(!servicePolicyDisposed, Error, "SERVICE_BINDING_DENIED");
+  // INTERNAL policies are attached to constructor-created stubs with an IoOwn client. Reading
+  // it enforces the same request owner as native dispatch, without a loopback RPC event.
+  getClient();
+}
+
 void JsRpcStub::dispose() {
+  servicePolicyDisposed = true;
   capnpClient = kj::none;
   rpcChannel = kj::none;
   externalMemoryAdjustment = kj::none;
@@ -1823,6 +2033,24 @@ void JsRpcStub::dispose() {
     d.list.remove(*this);
     disposalGroup = kj::none;
   }
+}
+
+void JsRpcStub::disposeForJs(jsg::Lock& js) {
+  KJ_DEFER(dispose());
+  if (servicePolicyDisposed) return;
+  servicePolicyDisposed = true;
+  KJ_IF_SOME(policy, servicePolicy) {
+    auto receiver = policy.getHandle(js);
+    auto fn = JSG_REQUIRE_NONNULL(receiver.get(js, js.symbolDispose()).tryCast<jsg::JsFunction>(),
+        Error, "SERVICE_BINDING_DENIED");
+    fn.call(js, receiver);
+  }
+}
+
+void JsRpcStub::setServicePolicy(jsg::Lock& js, jsg::JsObject policy) {
+  KJ_REQUIRE(servicePolicy == kj::none && !servicePolicyDisposed,
+      "Service stub policy was already installed or disposed");
+  servicePolicy = jsg::JsRef<jsg::JsObject>(js, policy);
 }
 
 void RpcStubDisposalGroup::disownAll() {
@@ -1842,13 +2070,20 @@ void RpcStubDisposalGroup::disposeAll() {
   KJ_ASSERT(list.empty());
 }
 
-kj::Maybe<jsg::Ref<JsRpcProperty>> JsRpcStub::getRpcMethod(jsg::Lock& js, kj::String name) {
+kj::Maybe<jsg::JsValue> JsRpcStub::getRpcMethod(jsg::Lock& js, kj::String name) {
   // Do not return a method for `then`, otherwise JavaScript decides this is a thenable, i.e. a
   // custom Promise, which will mean a Promise that resolves to this object will attempt to chain
   // with it, which is not what you want!
   if (name == "then"_kj) return kj::none;
 
-  return js.alloc<JsRpcProperty>(JSG_THIS, kj::mv(name));
+  KJ_IF_SOME(policy, servicePolicy) {
+    if (!servicePolicyDisposed) {
+      auto member = policy.getHandle(js).get(js, name);
+      return newRpcPolicyProperty(js, JSG_THIS, kj::mv(name), member);
+    }
+  }
+  const auto& handler = KJ_REQUIRE_NONNULL(js.tryGetTypeHandler<jsg::Ref<JsRpcProperty>>());
+  return jsg::JsValue(handler.wrap(js, js.alloc<JsRpcProperty>(JSG_THIS, kj::mv(name))));
 }
 
 void JsRpcStub::serialize(jsg::Lock& js, jsg::Serializer& serializer) {

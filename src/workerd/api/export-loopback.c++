@@ -51,9 +51,9 @@ kj::Maybe<kj::Own<jsg::Wrappable>> LoopbackDurableObjectClass::snapshotClone() c
 
 kj::Maybe<kj::Own<jsg::Wrappable>> LoopbackDurableObjectNamespace::snapshotClone() const {
   KJ_IF_SOME(copy, copyForSnapshot()) {
-    return ownAsWrappable(
-        kj::refcounted<LoopbackDurableObjectNamespace>(copy.channel, kj::mv(copy.idFactory),
-            actorCallRetriesAllowed, loopbackClass->cloneForSnapshot(), persistent));
+    return ownAsWrappable(kj::refcounted<LoopbackDurableObjectNamespace>(copy.channel,
+        kj::mv(copy.idFactory), copy.actorCallRetriesAllowed, loopbackClass->cloneForSnapshot(),
+        copy.persistent, copy.userDefinedRetryPolicy));
   }
   return kj::none;
 }

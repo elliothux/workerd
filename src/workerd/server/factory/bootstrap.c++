@@ -125,7 +125,8 @@ class LoopIo {
   explicit LoopIo(kj_rs_tokio::TokioAsyncIoContext& loop)
       : timer(loop.getTimer()),
         monotonicClock(kj::systemPreciseMonotonicClock()),
-        provider(loop.getTimer()) {}
+        provider(timer),
+        lowLevelProvider(timer) {}
   KJ_DISALLOW_COPY_AND_MOVE(LoopIo);
 
   FactoryIo get() {
@@ -135,6 +136,7 @@ class LoopIo {
       .network = provider.getNetwork(),
       .entropySource = entropySource,
       .fs = *fs,
+      .lowLevelProvider = lowLevelProvider,
     };
   }
 
@@ -150,6 +152,7 @@ class LoopIo {
   const kj::MonotonicClock& monotonicClock;
   // The tokio-backed kj::Network over the Runtime's loop.
   kj_rs_io::TokioAsyncIoProvider provider;
+  kj_rs_io::TokioLowLevelAsyncIoProvider lowLevelProvider;
 };
 
 kj::Maybe<kj::String> toKj(const kj::Maybe<::rust::String>& string) {
@@ -267,6 +270,10 @@ BuildInfo build_info() {
 
 ::rust::String newest_compat_date() {
   return newestCompatDateStr().as<RustCopyUncheckedUtf8>();
+}
+
+::rust::String compatibility_catalog() {
+  return compatibilityCatalogJson().as<RustCopyUncheckedUtf8>();
 }
 
 void cli_exit(int32_t code) {

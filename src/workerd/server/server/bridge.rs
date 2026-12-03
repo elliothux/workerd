@@ -37,6 +37,8 @@ pub use crate::in_process::InProcessServer;
 pub use crate::in_process::close_in_process_server;
 pub use crate::in_process::new_in_process_server;
 pub use crate::listen::udp::UdpFlow;
+pub use crate::loader::IsolateEviction;
+pub use crate::loader::LoaderGrant;
 pub use crate::log::ThreadBody;
 pub use crate::log::thread_body_run;
 pub use crate::pyodide::pyodide_bundle_fetch;
@@ -131,9 +133,17 @@ pub mod ffi {
         /// The `env` object: an encoded `Globals` message (compiled-bindings.capnp), in words.
         /// Unused for dynamic workers, whose env is a `Frankenvalue`.
         globals: Vec<u64>,
+        /// Whether the static worker explicitly declares a host extension factory binding.
+        has_host_extension_factory: bool,
         /// `accessBlobHeader`, when set: requests carrying this header have it parsed into the
         /// request's access info.
         access_blob_header: KjMaybe<String>,
+    }
+
+    /// Validated dynamic entrypoint or actor-class overrides, in the units declared by JS.
+    struct InvocationLimits {
+        cpu_ms: KjMaybe<u32>,
+        subrequests: KjMaybe<u32>,
     }
 
     /// A header the rewriter sets to `value`, or removes when it has none. `name` is a header
@@ -161,6 +171,7 @@ pub mod ffi {
     struct FacetStartInfo {
         id: KjOwn<ActorIdHandle>,
         actor_class: Box<ActorClassChannel>,
+        logical_depth: KjMaybe<u32>,
     }
 
     /// A response to an `HttpCall`: its status, the value of the header asked for (empty if it
@@ -353,6 +364,8 @@ pub mod ffi {
         /// if that is earlier. `workerd bench`'s `--compat-date=latest`, and its default.
         fn newest_compat_date() -> Result<String>;
 
+        fn compatibility_catalog() -> Result<String>;
+
         /// Ends the process with `code` at once, without running destructors (what
         /// `kj::ProcessContext::exit()` does when `KJ_CLEAN_SHUTDOWN` is not set). Does not return.
         fn cli_exit(code: i32);
@@ -452,6 +465,13 @@ pub mod ffi {
             config_service: KjMaybe<u32>,
             dynamic_source: KjMaybe<KjOwn<DynamicSource>>,
         ) -> Result<KjOwn<CompiledWorker>>;
+        async fn factory_new_dynamic_worker(
+            factory: &WorkerFactory,
+            spec: &WorkerSpec,
+            source: KjOwn<DynamicSource>,
+            eviction: Box<IsolateEviction>,
+            inherit_tails: bool,
+        ) -> Result<KjOwn<CompiledWorker>>;
         /// Compiles a throwaway copy of the config's worker `services[config_service]`, which
         /// `spec` compiled, in a new isolate, destroys it, and returns how long the phases of
         /// starting it took, for `workerd bench`. The copy has no inspector. Fails if the copy
@@ -474,6 +494,7 @@ pub mod ffi {
         /// them.
         type CompiledWorker;
         fn worker_info(worker: &CompiledWorker) -> WorkerInfo;
+        fn worker_take_python_snapshot(worker: &CompiledWorker) -> Result<Vec<u8>>;
         /// Compiles `ctx.exports` from an encoded `Globals` message. Called once, after the
         /// server has numbered the worker's loopback channels.
         fn worker_set_ctx_exports(worker: &CompiledWorker, globals: &[u64]) -> Result<()>;
@@ -499,6 +520,7 @@ pub mod ffi {
             channels: Box<ChannelFactory>,
             metadata: KjOwn<RequestMetadata>,
             tails: Box<WorkerInterfaceList>,
+            limits: KjMaybe<&InvocationLimits>,
         ) -> Result<KjOwn<WorkerInterface>>;
         /// Runs an idle actor's captured hook and flushes its writes, without starting a request
         /// through the container's retirement gate or counting the actor as active. `tails`
@@ -664,6 +686,12 @@ pub mod ffi {
         /// The source of a dynamic worker, as the worker that loads it supplies it; handed
         /// straight to `factory_new_worker`.
         type DynamicSource;
+        type LoaderAdmission;
+        type LoaderInvocationLease;
+        fn acquire_loader_invocation(
+            admission: &LoaderAdmission,
+            isolate_identity: usize,
+        ) -> Result<KjOwn<LoaderInvocationLease>>;
 
         /// Metadata of one request: the cf blob, the client address, span parents, the token
         /// factory a restored stub should use.
@@ -819,6 +847,10 @@ pub mod ffi {
         fn request_not_delivered_detail_id() -> u64;
         fn actor_predecessor_rejected_detail_id() -> u64;
 
+        /// Consumes the validated Unix broker descriptor, including on error.
+        unsafe fn factory_install_host_extension(factory: &WorkerFactory, fd: i32) -> Result<()>;
+        /// Fails when the broker disconnects.
+        async fn factory_watch_host_extension(factory: &WorkerFactory) -> Result<()>;
         /// Starts the inspector on `address` on its own thread; every isolate the factory
         /// creates afterwards registers with it. Returns the bound port.
         fn factory_start_inspector(factory: &WorkerFactory, address: &str) -> Result<u16>;
@@ -1119,27 +1151,45 @@ pub mod ffi {
         /// Aborts the isolate. A dynamic worker unloads; a static worker cannot be replaced, so
         /// the error is what ends the process.
         fn abort_isolate(self: &ChannelFactory, reason: &str) -> Result<()>;
-        /// Loads a dynamic worker, reachable as the returned stub's entrypoints and classes.
-        fn load_isolate(
-            self: &ChannelFactory,
-            loader_channel: u32,
+        fn get_loader_grant(self: &ChannelFactory, channel: u32) -> Result<Box<LoaderGrant>>;
+        fn create_loader_namespace(self: &ChannelFactory, channel: u32, name: &str) -> Result<Box<LoaderGrant>>;
+        fn revoke_loader_namespace(self: &ChannelFactory, channel: u32, name: &str) -> Result<()>;
+        fn revoke_loader_prefix(self: &ChannelFactory, channel: u32, prefix: &str) -> Result<()>;
+        fn require_loader_factory(self: &ChannelFactory, channel: u32) -> Result<()>;
+
+        type LoaderGrant;
+        fn is_delegated_loader(self: &LoaderGrant) -> bool;
+        fn transfer_loader_grant(self: &LoaderGrant) -> Result<Box<LoaderGrant>>;
+        fn load_from_grant(
+            self: &LoaderGrant,
             name: KjMaybe<&str>,
             source: KjOwn<DynamicSource>,
         ) -> Result<Box<WorkerStub>>;
+
         /// Whether this worker has the workerd debug port binding.
         fn has_debug_port(self: &ChannelFactory) -> bool;
 
         /// A loaded dynamic worker.
         type WorkerStub;
+        async unsafe fn take_python_snapshot<'a>(
+            self: &'a WorkerStub,
+            admission: &'a LoaderAdmission,
+        ) -> Result<Vec<u8>>;
+        type IsolateEviction;
+        fn evict(self: &IsolateEviction);
         fn entrypoint(
             self: &WorkerStub,
             name: KjMaybe<&str>,
             props: KjOwn<Frankenvalue>,
+            limits: InvocationLimits,
+            admission: KjRc<LoaderAdmission>,
         ) -> Box<SubrequestChannel>;
         fn actor_class(
             self: &WorkerStub,
             name: KjMaybe<&str>,
             props: KjOwn<Frankenvalue>,
+            limits: InvocationLimits,
+            admission: KjRc<LoaderAdmission>,
         ) -> Box<ActorClassChannel>;
 
         /// Something that can start a request: a worker entrypoint, an actor, an external
@@ -1202,6 +1252,19 @@ pub mod ffi {
         /// An actor's way back to the server: the requests it raises for itself, its facets
         /// (named child actors sharing its storage), and its transitions between idle and active.
         type ActorHooks;
+        fn require_host_container_tenant(self: &ActorHooks, owner: &ActorHooks) -> Result<()>;
+        fn host_container_tenant(self: &ActorHooks) -> Result<Box<ActorHooks>>;
+        fn reset_host_container_tenant(self: &ActorHooks, owner: &ActorHooks) -> Result<()>;
+        fn host_container_active(self: &ActorHooks) -> Result<bool>;
+        fn host_container_idle_finished(self: &ActorHooks);
+        fn host_container_state(self: &ActorHooks) -> KjMaybe<KjRc<HostContainerState>>;
+        fn set_host_container_state(
+            self: &ActorHooks,
+            state: KjRc<HostContainerState>,
+        ) -> Result<()>;
+        fn prepare_host_container_tenant(self: &ActorHooks) -> Box<ResultTask>;
+        fn clone_host_container_hooks(self: &ActorHooks) -> Box<ActorHooks>;
+
         /// Starts a request the actor raises for itself: an alarm, a hibernated WebSocket's
         /// event.
         fn start_request(
@@ -1228,7 +1291,17 @@ pub mod ffi {
         fn committer(self: &ActorHooks) -> Result<Box<Committer>>;
         /// Gives a request the actor's work makes what made it (`Cause`).
         fn stamp_cause(self: &ActorHooks, metadata: Pin<&mut RequestMetadata>);
+    }
 
+    unsafe extern "C++" {
+        type HostContainerState;
+        fn host_container_state_active(state: &HostContainerState);
+        fn host_container_state_inactive(state: &HostContainerState);
+        fn host_container_state_revoke(state: &HostContainerState);
+        fn host_container_state_retains_owner(state: &HostContainerState) -> bool;
+    }
+
+    extern "Rust" {
         type Committer;
         /// Makes the commits captured so far durable.
         fn commit(self: &Committer) -> Box<ResultTask>;
@@ -1389,4 +1462,15 @@ impl From<&ffi::Exception> for crate::Error {
             Ok(()) => kj::failed!("exception_throw() returned"),
         }
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn install_host_extension(
+    factory: &ffi::WorkerFactory,
+    fd: std::os::fd::OwnedFd,
+) -> crate::Result<()> {
+    use std::os::fd::IntoRawFd;
+
+    // SAFETY: C++ takes ownership at entry, including on error.
+    unsafe { ffi::factory_install_host_extension(factory, fd.into_raw_fd()) }.map_err(Into::into)
 }

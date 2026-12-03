@@ -60,6 +60,7 @@ use crate::cluster::ClusterNode;
 use crate::cluster::PeerSession;
 use crate::cluster::SessionService;
 use crate::listen::loopback::Loopback;
+use crate::loader::LoaderMode;
 use crate::loader::WorkerLoaderNamespace;
 use crate::services::DiskDirectoryService;
 use crate::services::assets::Assets;
@@ -1700,7 +1701,7 @@ impl Server {
             .worker_loaders
             .iter()
             .map(|designator| self.worker_loader(designator))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         worker.link(
             LinkedChannels {
@@ -1814,16 +1815,25 @@ impl Server {
     fn worker_loader(
         self: &Rc<Self>,
         designator: &WorkerLoaderDesignator,
-    ) -> Rc<WorkerLoaderNamespace> {
+    ) -> Result<Rc<WorkerLoaderNamespace>> {
+        let mode = if designator.factory { LoaderMode::Factory } else { LoaderMode::Ordinary };
+        let new_loader = || WorkerLoaderNamespace::new(
+            Rc::downgrade(self),
+            designator.name.clone(),
+            mode,
+            designator.inherit_tails,
+        );
         let mut loaders = self.worker_loaders.borrow_mut();
         if let Some(id) = &designator.id {
-            return Rc::clone(loaders.by_id.entry(id.clone()).or_insert_with(|| {
-                WorkerLoaderNamespace::new(Rc::downgrade(self), designator.name.clone())
-            }));
+            let loader = loaders.by_id.entry(id.clone()).or_insert_with(new_loader);
+            if !loader.matches(mode, designator.inherit_tails) {
+                return Err(kj::failed!("WorkerLoader id {id} has conflicting factory or tail settings"));
+            }
+            return Ok(Rc::clone(loader));
         }
-        let loader = WorkerLoaderNamespace::new(Rc::downgrade(self), designator.name.clone());
+        let loader = new_loader();
         loaders.anonymous.push(Rc::clone(&loader));
-        loader
+        Ok(loader)
     }
 }
 

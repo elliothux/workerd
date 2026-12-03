@@ -97,6 +97,9 @@ struct Global {
     }
     workerLoader @42 :UInt32;
     workerdDebugPort @43 :Void;
+    workerLoaderFactory @44 :UInt32;
+    hostExtensionFactory @45 :UInt32;
+    queueWireCodec @46 :Void;
   }
 }
 

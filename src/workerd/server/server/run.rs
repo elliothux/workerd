@@ -74,6 +74,9 @@ pub struct RunOptions {
     pub inspector: Option<String>,
     /// `--control-fd`: where the `listen` events go, one JSON object per line.
     pub control: Option<std::fs::File>,
+    /// The connected Unix socket duplicated for the host extension broker to own.
+    #[cfg(unix)]
+    pub host_extension: Option<std::os::fd::OwnedFd>,
     /// `--debug-port`.
     pub debug_port: Option<String>,
     /// Where `serve` tells a person each socket's URL, unless a tool reads `--control-fd`.
@@ -477,8 +480,31 @@ async fn serve_listeners(listeners: &mut Listeners) -> Result<()> {
 /// In a cluster, the instance first hands its Durable Objects off while it keeps serving, then
 /// leaves the cluster, and accepts requests for a grace period at least; the cluster's
 /// `stopTimeoutMs` bounds all of it, from the end of the shutdown delay.
-#[expect(clippy::too_many_lines, reason = "a server's life, from start to stop")]
 pub async fn run(
+    factory: Rc<Factory>,
+    options: RunOptions,
+    report: Reporter,
+    drain: impl Stream<Item = ()>,
+) -> Result<()> {
+    #[cfg(unix)]
+    let options = {
+        let mut options = options;
+        if let Some(fd) = options.host_extension.take() {
+            crate::bridge::install_host_extension(factory.raw(), fd)?;
+            let disconnected = std::pin::pin!(ffi::factory_watch_host_extension(factory.raw()));
+            let serving = std::pin::pin!(run_serving(Rc::clone(&factory), options, report, drain));
+            return match futures::future::select(disconnected, serving).await {
+                Either::Left((result, _)) => result.map_err(Into::into),
+                Either::Right((result, _)) => result,
+            };
+        }
+        options
+    };
+    run_serving(factory, options, report, drain).await
+}
+
+#[expect(clippy::too_many_lines, reason = "a server's life, from start to stop")]
+async fn run_serving(
     factory: Rc<Factory>,
     options: RunOptions,
     report: Reporter,
@@ -744,6 +770,26 @@ pub async fn test(
     service_pattern: &str,
     entrypoint_pattern: &str,
 ) -> Result<Option<bool>> {
+    Ok(test_with_owner(
+        factory,
+        options,
+        report,
+        service_pattern,
+        entrypoint_pattern,
+    )
+    .await?
+    .map(|(passed, _server)| passed))
+}
+
+/// Runs the test handlers and returns the service graph to its in-process owner. The test
+/// listeners end here, but the owner can keep background service requests alive until close.
+pub(crate) async fn test_with_owner(
+    factory: Rc<Factory>,
+    options: RunOptions,
+    report: Reporter,
+    service_pattern: &str,
+    entrypoint_pattern: &str,
+) -> Result<Option<(bool, Rc<Server>)>> {
     let patterns = (service_pattern, entrypoint_pattern);
     let Some((mut running, cases)) =
         start_local(factory, options, report, patterns, "test").await?
@@ -782,7 +828,7 @@ pub async fn test(
     if passed + failed == 0 {
         tracing::error!("No tests found!");
     }
-    Ok(Some(passed > 0 && failed == 0))
+    Ok(Some((passed > 0 && failed == 0, running.server)))
 }
 
 /// `workerd bench`: runs the `bench()` handler of every entrypoint matching the patterns.

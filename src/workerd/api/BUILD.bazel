@@ -33,6 +33,8 @@ filegroup(
         "js-streams-bridge.c++",
         "js-writable-stream.c++",
         "messagechannel.c++",
+        "open-compute-durable-object.c++",
+        "open-compute-service.c++",
         "per-isolate-bootstrap.c++",
         "performance.c++",
         "queue.c++",
@@ -96,6 +98,8 @@ filegroup(
         "js-streams-bridge.h",
         "js-writable-stream.h",
         "messagechannel.h",
+        "open-compute-durable-object.h",
+        "open-compute-service.h",
         "per-isolate-bootstrap.h",
         "performance.h",
         "performance-bootstrap.h",
@@ -176,6 +180,8 @@ wd_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//src/workerd/io",
+        "//src/workerd/util:completion-membrane",
+        "@capnp-cpp//src/capnp/compat:json",
     ],
 )
 
@@ -960,9 +966,22 @@ kj_test(
     ],
 )
 
+wd_cc_library(
+    name = "open-compute-policy-channel-tests",
+    testonly = True,
+    alwayslink = True,
+    srcs = ["open-compute-policy-channel-test.c++"],
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+        "@capnp-cpp//src/kj:kj-test",
+    ],
+)
+
 kj_test(
     src = "container-test.c++",
     deps = [
+        ":open-compute-policy-channel-tests",
         "//src/workerd/io",
         "//src/workerd/tests:test-fixture",
         "//src/workerd/util:stream-utils",

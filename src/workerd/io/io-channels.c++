@@ -198,6 +198,11 @@ resolveCap(kj::Own<Frankenvalue::CapTableEntry> cap) {
       }
     }
     KJ_UNREACHABLE;
+  } else if (kj::tryDowncast<IoChannelFactory::WorkerLoaderChannel>(*cap) != kj::none ||
+      kj::tryDowncast<IoChannelFactory::HostFacetChannel>(*cap) != kj::none ||
+      kj::tryDowncast<IoChannelFactory::HostExtensionChannel>(*cap) != kj::none) {
+    // Host capabilities are already resolved, process-local references with no token lookup.
+    return kj::mv(cap);
   } else {
     auto& ref = *cap;
     KJ_FAIL_ASSERT("unknown type in Frankenvalue", typeid(ref).name());
@@ -329,6 +334,10 @@ kj::Promise<void> DynamicWorkerSource::ensureAllResolved() {
   KJ_IF_SOME(promise, env.resolveCaps(resolveCap)) {
     promises.add(promise.then([this](Frankenvalue resolved) { env = kj::mv(resolved); }));
   }
+  KJ_IF_SOME(promise, privateEnv.resolveCaps(resolveCap)) {
+    promises.add(
+        promise.then([this](Frankenvalue resolved) { privateEnv = kj::mv(resolved); }));
+  }
 
   auto resolveChannelSlot = [&](auto& slot) {
     KJ_SWITCH_ONEOF(slot->getResolved()) {
@@ -344,6 +353,9 @@ kj::Promise<void> DynamicWorkerSource::ensureAllResolved() {
   };
 
   KJ_IF_SOME(slot, globalOutbound) {
+    resolveChannelSlot(slot);
+  }
+  KJ_IF_SOME(slot, cacheApiOutbound) {
     resolveChannelSlot(slot);
   }
 

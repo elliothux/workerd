@@ -137,6 +137,14 @@ fn run_command(args: args::Main, executable: Option<Executable>) -> workerd_serv
     let verbose = args.global.verbose;
 
     match args.command {
+        args::Command::CompatibilityCatalog => {
+            print!("{}", workerd_server::bridge::ffi::compatibility_catalog()?);
+            Ok(0)
+        }
+        args::Command::ContainerProtocolVersion => {
+            println!("open-compute-container-protocol-v4");
+            Ok(0)
+        }
         args::Command::Serve {
             config,
             const_name,
@@ -711,6 +719,20 @@ fn serve_options<T: CommandFactory>(
             "socket '{name}' is given both --socket-addr and --socket-fd; use one"
         ));
     }
+    #[cfg(windows)]
+    if serve.host_extension_fd.is_some() {
+        usage_error::<T>("--host-extension-fd is not supported on Windows".to_owned());
+    }
+    #[cfg(unix)]
+    let host_extension = serve.host_extension_fd.map(|fd| {
+        if serve.control_fd == Some(fd) || serve.socket_fd_overrides.iter().any(|s| s.fd == fd) {
+            usage_error::<T>(format!(
+                "--host-extension-fd={fd}: descriptor is already in use"
+            ));
+        }
+        socket_fd::host_extension_socket(fd)
+            .unwrap_or_else(|error| usage_error::<T>(format!("--host-extension-fd={fd}: {error}")))
+    });
     let mut inherited = Vec::with_capacity(serve.socket_fd_overrides.len());
     let mut socket_fds = std::collections::HashMap::new();
     for args::SocketFd { name, fd } in serve.socket_fd_overrides {
@@ -737,6 +759,8 @@ fn serve_options<T: CommandFactory>(
         socket_addresses: args::override_map(serve.socket_addr_overrides),
         socket_fds,
         control,
+        #[cfg(unix)]
+        host_extension,
         debug_port: serve.debug_port,
         cluster_address: serve.cluster_address,
         cluster_advertise: serve.cluster_advertise,

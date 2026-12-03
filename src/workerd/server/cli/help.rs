@@ -107,6 +107,7 @@ macro_rules! tool_options {
         "\
 Tools:
       --control-fd <fd>              Write each socket's port to fd (JSON)
+      --host-extension-fd <fd>       Use an inherited Unix stream for the host extension broker
       --debug-port <addr>            Full-access debug RPC, for Miniflare
 "
     };
@@ -197,6 +198,8 @@ Usage:
   workerd bench <config> [filter]    Run its bench handlers
   workerd compile <config> > app     Build a self-contained binary
   workerd repl [config]              Evaluate JavaScript (experimental)
+  workerd compatibility-catalog     Print the compiled compatibility catalog
+  workerd container-protocol-version Print the private native Container attachment protocol version
   workerd <command> -h               Its options, as in workerd serve -h
 
 Quick start:

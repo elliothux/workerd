@@ -153,7 +153,8 @@ struct IsolateWithStore {
   kj::Own<const Worker> newWorker(const Worker::Script& script) {
     return kj::atomicRefcounted<Worker>(kj::atomicAddRef(script),
         kj::atomicRefcounted<WorkerObserver>(),
-        [](jsg::Lock&, const Worker::Api&, v8::Local<v8::Object>, v8::Local<v8::Object>) {},
+        [](jsg::Lock&, const Worker::Api&, v8::Local<v8::Object>,
+            v8::Local<v8::Object>) -> kj::Maybe<jsg::V8Ref<v8::Function>> { return kj::none; },
         IsolateObserver::StartType::COLD, SpanParent(nullptr),
         Worker::LockType(Worker::Lock::TakeSynchronously(kj::none)));
   }

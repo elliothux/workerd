@@ -322,6 +322,78 @@ kj::Maybe<void *> TokioAsyncIoStream::getWin32Handle() const {
 }
 #endif
 
+#if !_WIN32
+// =======================================================================================
+// TokioAsyncCapabilityStream
+
+kj::Promise<size_t> TokioAsyncCapabilityStream::tryRead(
+    void *buffer, size_t minBytes, size_t maxBytes) {
+  return started(stream_try_read(*inner, reinterpret_cast<uint8_t *>(buffer), maxBytes, minBytes));
+}
+
+kj::Promise<void> TokioAsyncCapabilityStream::write(kj::ArrayPtr<const kj::byte> buffer) {
+  return started(stream_write(*inner, ::rust::Slice<const uint8_t>(buffer.begin(), buffer.size())));
+}
+
+kj::Promise<void> TokioAsyncCapabilityStream::write(
+    kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) {
+  KjPieces owned{pieces};
+  co_await stream_write_pieces(*inner, owned);
+}
+
+kj::Promise<void> TokioAsyncCapabilityStream::whenWriteDisconnected() {
+  return started(stream_when_write_disconnected(*inner));
+}
+
+void TokioAsyncCapabilityStream::shutdownWrite() {
+  stream_shutdown_write(*inner);
+}
+
+void TokioAsyncCapabilityStream::abortRead() {
+  stream_abort_read(*inner);
+}
+
+void TokioAsyncCapabilityStream::getsockname(struct sockaddr *addr, kj::uint *length) {
+  copyOut(encodeSockaddr(stream_local_addr(*inner)), addr, length);
+}
+
+void TokioAsyncCapabilityStream::getpeername(struct sockaddr *addr, kj::uint *length) {
+  copyOut(encodeSockaddr(stream_peer_addr(*inner)), addr, length);
+}
+
+kj::Maybe<int> TokioAsyncCapabilityStream::getFd() const {
+  return static_cast<int>(stream_raw_handle(*inner));
+}
+
+kj::Promise<void> TokioAsyncCapabilityStream::writeWithFds(kj::ArrayPtr<const kj::byte>,
+    kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>,
+    kj::ArrayPtr<const int>) {
+  KJ_UNIMPLEMENTED("sending descriptors is not implemented by the tokio backend");
+}
+
+kj::Promise<kj::AsyncCapabilityStream::ReadResult> TokioAsyncCapabilityStream::tryReadWithFds(
+    void *buffer, size_t minBytes, size_t maxBytes, kj::OwnFd *fdBuffer, size_t maxFds) {
+  auto received = co_await stream_read_with_fds(
+      *inner, reinterpret_cast<uint8_t *>(buffer), maxBytes, minBytes, maxFds);
+  KJ_REQUIRE(received.fds.size() <= maxFds, "capability stream returned excess descriptors");
+  for (size_t i = 0; i < received.fds.size(); ++i) {
+    fdBuffer[i] = kj::OwnFd(received.fds[i]);
+  }
+  co_return ReadResult{received.byte_count, received.fds.size()};
+}
+
+kj::Promise<void> TokioAsyncCapabilityStream::writeWithStreams(kj::ArrayPtr<const kj::byte>,
+    kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>,
+    kj::Array<kj::Own<kj::AsyncCapabilityStream>>) {
+  KJ_UNIMPLEMENTED("capability-stream object passing is not implemented by the tokio backend");
+}
+
+kj::Promise<kj::AsyncCapabilityStream::ReadResult> TokioAsyncCapabilityStream::tryReadWithStreams(
+    void *, size_t, size_t, kj::Own<kj::AsyncCapabilityStream> *, size_t) {
+  KJ_UNIMPLEMENTED("capability-stream object passing is not implemented by the tokio backend");
+}
+#endif
+
 // =======================================================================================
 // TokioConnectionReceiver
 
@@ -535,6 +607,13 @@ kj::Own<kj::AsyncOutputStream> TokioLowLevelAsyncIoProvider::wrapOutputFd(Fd fd,
 kj::Own<kj::AsyncIoStream> TokioLowLevelAsyncIoProvider::wrapSocketFd(Fd fd, kj::uint flags) {
   return kj::heap<TokioAsyncIoStream>(wrap_socket_fd(static_cast<int64_t>(fd), flags));
 }
+
+#if !_WIN32
+kj::Own<kj::AsyncCapabilityStream> TokioLowLevelAsyncIoProvider::wrapUnixSocketFd(
+    Fd fd, kj::uint flags) {
+  return kj::heap<TokioAsyncCapabilityStream>(wrap_socket_fd(static_cast<int64_t>(fd), flags));
+}
+#endif
 
 // No workerd caller (it connects through kj::Network), and the one KJ operation that would need
 // a hand-written non-blocking connect(2) + SO_ERROR sequence over a foreign descriptor.

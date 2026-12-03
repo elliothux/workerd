@@ -602,6 +602,7 @@ build:release_macos_x64 --config=release_macos --config=x64-release
 # Cross-compiled release build for x86_64.
 build:release_macos_cross_x86_64 --config=release_macos --config=x64-cross-release
 build:release_macos_cross_x86_64 --config=macos-cross-x86_64
+test:release_macos_cross_x86_64 --test_timeout=1,60,60,240
 
 # On macOS, optionally compile using LLD (19 or higher is compatible with the default flags added by
 # apple_support). Requires Homebrew's lld package to be installed and symlinked into /usr/local/bin.

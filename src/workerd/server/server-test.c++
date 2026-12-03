@@ -9,6 +9,7 @@
 #include <workerd/server/workerd.capnp.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/capnp-mock.h>
+#include <workerd/util/strong-bool.h>
 #include <workerd/util/thread-scopes.h>
 
 #include <kj-rs-io/async-io.h>
@@ -3033,6 +3034,572 @@ KJ_TEST("Server: configuring a DO namespace with no class export is not an error
     Content-Length: 21
 
     Internal Server Error)"_blockquote);
+}
+
+WD_STRONG_BOOL(ExplicitMonitor);
+
+kj::String hostContainerOwnerConfig(int64_t inactivityMs = 0,
+    bool defaultCleanup = false,
+    ExplicitMonitor explicitMonitor = ExplicitMonitor::YES,
+    bool snapshotPolicyIo = false) {
+  return kj::str(R"((
+    extensions = [(modules = [
+      (name = "cloudflare-internal:open-compute-host-policy", internal = true,
+       esModule = "export default () => namespace => namespace;")
+    ])],
+    services = [
+      (name = "host", worker = (
+        compatibilityDate = "2026-09-08",
+        compatibilityFlags = ["experimental"],
+        modules = [(name = "host.js", esModule =
+          `import { DurableObject } from 'cloudflare:workers';
+          `let births = 0; const grants = [];
+          `const source = "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers'; let constructions = 0; export class Proxy extends WorkerEntrypoint { async fetch(request) { if (new URL(request.url).pathname === '/slow') await scheduler.wait(30000); return new Response(this.env.OUTBOUND_HOST); } } export class Tenant extends DurableObject { async capture() { return await this.ctx.container.snapshotContainer({name: 'owner-checkpoint'}); } constructorSerial() { return this.serial; } async inactivityState() { const info = await this.ctx.container.inspect(); return {running: this.ctx.container.running, info}; } async waitStopped() { await this.ctx.container.monitor(); } async startReplacement() { this.ctx.container.start(); if (!await this.ctx.container.inspect()) throw new Error('Replacement did not start'); } async registerAfterRevoke() { try { await this.ctx.container.interceptOutboundHttp(this.env.OUTBOUND_HOST, this.ctx.exports.Proxy({})); return true; } catch { return false; } } constructor(ctx, env) { super(ctx, env); this.serial = ++constructions; this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS visits (count INTEGER)'); this.ctx.storage.sql.exec('INSERT INTO visits SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM visits)'); if (env.EXPLICIT_MONITOR) this.ctx.waitUntil(this.ctx.container.monitor().catch(() => {})); this.applyOutboundInterceptionPromise = Promise.resolve(); this.ctx.blockConcurrencyWhile(async () => { await this.ctx.storage.get('outbound-ready'); if (env.INACTIVITY_MS) await this.ctx.container.setInactivityTimeout(env.INACTIVITY_MS); if (this.ctx.container.running) this.applyOutboundInterceptionPromise = this.applyOutboundInterception(); }); } async applyOutboundInterception() { await this.ctx.container.interceptAllOutboundHttp(this.ctx.exports.Proxy({})); await this.ctx.container.interceptOutboundHttp(this.env.OUTBOUND_HOST, this.ctx.exports.Proxy({})); } async fetch(request) { const path = new URL(request.url).pathname; if (path === '/snapshot-stream' || path === '/directory-snapshot-stream') return new Response(new ReadableStream({start: async (controller) => { try { const snapshot = path === '/directory-snapshot-stream' ? await this.ctx.container.snapshotDirectory({dir: '/app/data', name: 'owner-checkpoint'}) : await this.ctx.container.snapshotContainer({name: 'owner-checkpoint'}); controller.enqueue(new TextEncoder().encode(JSON.stringify(snapshot))); controller.close(); } catch { controller.error(new Error('Snapshot stream failed')); } }})); if (path === '/prepare') { let rejected = false; try { await this.ctx.container.interceptOutboundHttp('', this.ctx.exports.Proxy({})); } catch { rejected = true; } if (!rejected) throw new Error('Invalid pre-start address was accepted'); await this.ctx.container.interceptAllOutboundHttp(this.ctx.exports.Proxy({})); await this.ctx.container.interceptOutboundHttp(this.env.OUTBOUND_HOST, this.ctx.exports.Proxy({})); await this.ctx.container.interceptOutboundHttps(this.env.OUTBOUND_HOST + '.secure', this.ctx.exports.Proxy({})); return new Response('registered'); } if (path === '/background') this.ctx.waitUntil(scheduler.wait(30000)); if (path === '/stop') await this.ctx.container.destroy(); this.ctx.storage.sql.exec('UPDATE visits SET count=count+1'); return new Response(this.ctx.container.running + ':' + this.ctx.storage.sql.exec('SELECT count FROM visits').one().count); } }";
+          `export class Host extends DurableObject {
+          `  constructor(ctx, env) {
+          `    super(ctx, env);
+          `    this.birth = ++births;
+          `    this.bind(ctx, env);
+          `  }
+          `  bind(ctx, env) {
+          `    this.leaseActive = (this.birth === 1 && this.replaced) || this.birth > 2; this.leaseKey = (this.birth === 1 ? 'a' : '9').repeat(64);
+          `    this.grant = env.factory.getContainer(ctx.facets, 'Tenant', async (_start, stop, completed, _startup, expected) => {
+          `      if (env.snapshotPolicyIo) { const resolved = await env.engine.fetch('http://unit/stats'); await resolved.arrayBuffer(); }
+          `      if (expected && expected !== this.leaseKey) throw new Error('Stale execution authority');
+          `      if (stop && completed) { if (env.inactivityMs || env.defaultCleanup) { await env.engine.fetch('http://unit/containers/' + this.leaseKey, {method:'DELETE'}); await env.engine.fetch('http://unit/containers/' + this.leaseKey + '-proxy', {method:'DELETE'}); } this.leaseActive = false; return undefined; }
+          `      if (_start) this.leaseActive = true;
+          `      if (!this.leaseActive) return undefined;
+          `      return ({
+          `      leaseKey: this.leaseKey, imageRef: 'sha256:' + 'b'.repeat(64),
+          `      providerContractSha256: 'e'.repeat(64), controlToken: (this.controlRotated ? '6' : 'c').repeat(64),
+          `      callbackToken: (this.callbackRotated ? '8' : 'd').repeat(64), nativeStartupJson: '{}',
+          `      inspection: {image: 'registry/owner@sha256:' + 'b'.repeat(64), labels: [{name:'owner',value:'tenant'}]}
+          `    }); }, async (expected, name, directory) => {
+          `      if (expected !== this.leaseKey || !this.leaseActive || name !== 'owner-checkpoint') throw new Error('Invalid capture authority');
+          `      if (directory !== undefined && directory !== '/app/data') throw new Error('Invalid directory capture authority');
+          `      const policy = await this.env.engine.fetch('http://unit/stats'); if (!policy.ok) throw new Error('Snapshot policy I/O failed'); await policy.arrayBuffer();
+          `      return {id: 'ee2acc27-21e4-48a7-96f4-9790eb855d78', size: 2850, name, ...(directory === undefined ? {} : {dir: directory})};
+          `    }, {});
+          `    grants.push(this.grant);
+          `    const loaded = env.loader.load({compatibilityDate:'2026-09-08',
+          `      compatibilityFlags:env.snapshotPolicyIo ? ['experimental'] : [], allowExperimental:env.snapshotPolicyIo, mainModule:'tenant.js',
+          `      modules:{'tenant.js':source}, env:{INACTIVITY_MS: env.inactivityMs, EXPLICIT_MONITOR: env.explicitMonitor, OUTBOUND_HOST: this.birth === 1 ? (this.replaced ? 'replaced.invalid' : 'first.invalid') : 'resumed.invalid'}, openComputePrivateEnv:{},
+          `      openComputeHostPolicy:true, openComputeContainer:this.grant,
+          `      globalOutbound:env.outbound});
+          `    this.child = ctx.facets.get('tenant', () => ({
+          `      class:loaded.getDurableObjectClass('Tenant'), id:'tenant'}));
+          `  }
+          `  async fetch(request) {
+          `    if (new URL(request.url).pathname === '/repair') return new Response(String(await this.child.constructorSerial()));
+          `    if (new URL(request.url).pathname === '/state') return new Response(JSON.stringify(await this.child.inactivityState()));
+          `    if (new URL(request.url).pathname === '/snapshot') return new Response(JSON.stringify(await this.child.capture()));
+          `    if (['/snapshot-stream', '/directory-snapshot-stream'].includes(new URL(request.url).pathname)) return this.child.fetch(request);
+          `    if (new URL(request.url).pathname === '/retire') this.ctx.abort('Server shutting down.');
+          `    if (new URL(request.url).pathname === '/failed-warm') {
+          `      const serial = await this.child.constructorSerial();
+          `      await this.env.engine.fetch('http://unit/fail-next-start');
+          `      let rejected = false; try { await this.grant.start(); } catch { rejected = true; }
+          `      this.leaseActive = false;
+          `      if (!rejected || await this.child.constructorSerial() !== serial) throw new Error('Failed start retired its tenant context');
+          `      return new Response('unchanged');
+          `    }
+          `    if (new URL(request.url).pathname === '/rotate' || new URL(request.url).pathname === '/rotate-control') {
+          `      const serial = await this.child.constructorSerial(); this.callbackRotated = true;
+          `      if (new URL(request.url).pathname === '/rotate-control') this.controlRotated = true;
+          `      await this.env.outbound.fetch('http://127.0.0.1:39002/unit-rotate');
+          `      await this.grant.start();
+          `      if (await this.child.constructorSerial() !== serial) throw new Error('Credential rotation retired its tenant context');
+          `    }
+          `    if (new URL(request.url).pathname === '/warm') await this.grant.start();
+          `    if (new URL(request.url).pathname === '/swap-execution' || new URL(request.url).pathname === '/swap-execution-public') {
+          `      const sameFacet = new URL(request.url).pathname === '/swap-execution-public'; const serial = await this.child.constructorSerial();
+          `      await this.env.engine.fetch('http://unit/containers/' + this.leaseKey, {method:'DELETE'});
+          `      await this.env.engine.fetch('http://unit/containers/' + this.leaseKey + '-proxy', {method:'DELETE'});
+          `      await this.env.outbound.fetch('http://127.0.0.1:39002/unit-mark-retired');
+          `      if (sameFacet) await this.child.waitStopped();
+          `      this.leaseActive = false; this.leaseKey = '7'.repeat(64);
+          `      if (sameFacet) { await this.child.startReplacement(); if (await this.child.constructorSerial() !== serial) throw new Error('Same-facet execution replacement reconstructed its context'); } else await this.grant.start();
+          `      await this.env.outbound.fetch('http://127.0.0.1:39002/unit-close-retired');
+          `      await scheduler.wait(2000);
+          `    }
+          `    if (new URL(request.url).pathname === '/replace') {
+          `      this.grant.revoke();
+          `      if (await this.child.registerAfterRevoke()) throw new Error('Revoked facet registered an outbound callback');
+          `      this.ctx.facets.abort('tenant', new Error('Code switched'));
+          `      this.replaced = true; this.bind(this.ctx, this.env);
+          `      await this.child.fetch('http://tenant/prepare');
+          `    }
+          `    if (new URL(request.url).pathname === '/recover') await this.child.fetch('http://tenant/prepare');
+          `    if (new URL(request.url).pathname === '/first' || new URL(request.url).pathname === '/start') {
+          `      const before = await this.env.engine.fetch('http://unit/stats').then(r => r.text());
+          `      await this.child.fetch('http://tenant/prepare');
+          `      const after = await this.env.engine.fetch('http://unit/stats').then(r => r.text());
+          `      if (before !== after) throw new Error('Pre-start registration reached the Engine');
+          `      if (new URL(request.url).pathname === '/first') await this.grant.start();
+          `    }
+          `    if (new URL(request.url).pathname === '/start') {
+          `      let rejected = false; try { await grants[0].start(); } catch { rejected = true; }
+          `      if (!rejected) throw new Error('Retired owner grant was accepted');
+          `      await this.grant.start();
+          `    }
+          `    const dns = await this.env.outbound.fetch('http://127.0.0.1:39002/unit-dns').then(r => r.json());
+          `    const expectedHost = this.birth === 1 ? (this.replaced ? 'replaced.invalid' : 'first.invalid') : 'resumed.invalid';
+          `    if (new URL(request.url).pathname !== '/' && new URL(request.url).pathname !== '/stop' && new URL(request.url).pathname !== '/warm' && new URL(request.url).pathname !== '/swap-execution' && new URL(request.url).pathname !== '/swap-execution-public' &&
+          `        (dns.length !== 1 || dns[0] !== '*')) {
+          `      throw new Error('Native outbound state was not refreshed');
+          `    }
+          `    if (new URL(request.url).pathname !== '/stop' && this.leaseActive) {
+          `      const response = await this.env.outbound.fetch('http://127.0.0.1:39002/unit-callback?host=' + expectedHost);
+          `      const actual = await response.text(); if (actual !== expectedHost) throw new Error('Wrong native callback owner: ' + actual);
+          `    }
+          `    const response = await this.child.fetch(request);
+          `    return new Response(this.birth + ':' + await response.text());
+          `  }
+          `}
+          `export default {async fetch(request, env) {
+          `  try { return await env.objects.get(env.objects.idFromName('owner')).fetch(request); }
+          `  catch (error) { if (new URL(request.url).pathname === '/retire') return new Response('retired'); throw error; }
+          `}};
+        )],
+        bindings = [
+          (name = "inactivityMs", json = ")",
+      inactivityMs, R"("),
+          (name = "defaultCleanup", json = ")",
+      defaultCleanup ? "true" : "false", R"("),
+          (name = "explicitMonitor", json = ")",
+      explicitMonitor == ExplicitMonitor::YES ? "true" : "false", R"("),
+          (name = "snapshotPolicyIo", json = ")",
+      snapshotPolicyIo ? "true" : "false", R"("),
+          (name = "objects", durableObjectNamespace = "Host"),
+          (name = "factory", workerLoader = (factory = true)),
+          (name = "loader", workerLoader = ()),
+          (name = "outbound", service = "network"),
+          (name = "engine", service = "docker")
+        ],
+        durableObjectNamespaces = [(className = "Host", uniqueKey = "owner", enableSql = true)],
+        durableObjectStorage = (localDisk = "storage"),
+        containerEngine = (localDocker = (socketPath = "docker-addr",
+          containerEgressInterceptorImage = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")),
+        globalOutbound = "network"
+      )),
+      (name = "storage", disk = (path = "storage", writable = true)),
+      (name = "network", network = (allow = ["network", "local"], deny = ["unix", "unix-abstract"])),
+      (name = "docker", worker = (
+        compatibilityDate = "2026-09-08",
+        modules = [(name = "docker.js", esModule =
+          `const states = new Map(); let requests = 0; let starts = 0; let deletes = 0; let failNextStart = false;
+          `export default {async fetch(request) {
+          `  await request.arrayBuffer();
+          `  const path = new URL(request.url).pathname; const name = path.split('/')[2];
+          `  if (path === '/fail-next-start') { failNextStart = true; return new Response(null,{status:204}); }
+          `  if (path === '/stats') return new Response(String(requests));
+          `  if (path === '/shutdown-proof') return new Response(String(states.get('9'.repeat(64))) + ':' + String(states.get('9'.repeat(64) + '-proxy')));
+          `  if (path === '/process-proof') return new Response(String(starts) + ':' + String(deletes));
+          `  if (path === '/live-count') return new Response(String([...states.values()].filter(Boolean).length));
+          `  ++requests;
+          `  if (path.endsWith('/archive')) return new Response(null,{status:200});
+          `  if (path === '/containers/create') return Response.json({Id:new URL(request.url).searchParams.get('name')},{status:201});
+          `  if (path.endsWith('/start')) { if (failNextStart) { failNextStart = false; return new Response(null,{status:503}); } ++starts; states.set(name,true); return new Response(null,{status:204}); }
+          `  if (path === '/volumes') return Response.json({Volumes:[]});
+          `  if (path === '/networks/bridge') return Response.json({IPAM:{Config:[{Gateway:'127.0.0.1',Subnet:'127.0.0.0/8'}]}});
+          `  if (path.endsWith('/wait')) { while (states.get(name)) await scheduler.wait(1000); return Response.json({StatusCode:0}); }
+          `  if (request.method === 'DELETE') { ++deletes; states.set(name,false); return new Response(null,{status:204}); }
+          `  if (path.endsWith('/json')) return Response.json({
+          `    State:{Status:states.get(name) ? 'running' : 'exited'}, NetworkSettings:{Ports:{'39001/tcp':[{HostIp:'127.0.0.1',HostPort:'39002'}]}}
+          `  });
+          `  throw new Error('Unexpected unit Engine request');
+          `}};
+        )]
+      )),
+      (name = "sidecar", worker = (
+        compatibilityDate = "2026-09-08",
+        modules = [(name = "sidecar.js", esModule =
+          `import { DurableObject } from 'cloudflare:workers';
+          `let pool = {idle:0}; let dns = []; const channels = []; let retired = []; let ready; let callbackToken = 'd'.repeat(64);
+          `export class Sidecar extends DurableObject {async serve(readable, writable) {
+          `  const reader = readable.getReader();
+          `  const writer = writable.getWriter();
+          `  let request = '';
+          `  while (!request.includes('\r\n\r\n')) {
+          `    const part = await reader.read();
+          `    if (part.done) return;
+          `    request += new TextDecoder().decode(part.value);
+          `  }
+          `  const headerEnd = request.indexOf('\r\n\r\n') + 4;
+          `  const length = Number(request.slice(0, headerEnd).match(/content-length: (\d+)/i)?.[1] ?? 0);
+          `  while (request.length < headerEnd + length) {
+          `    const part = await reader.read();
+          `    if (part.done) return;
+          `    request += new TextDecoder().decode(part.value);
+          `  }
+
+          `  if (request.startsWith('CONNECT ')) {
+          `    const owner = pool; while (owner.idle >= 16) await scheduler.wait(200); ++owner.idle;
+          `    let unused = true; const take = () => { if (unused) { unused = false; --owner.idle; } };
+          `    try {
+          `    await writer.write(new TextEncoder().encode('HTTP/1.1 200 OK\r\n\r\n'));
+          `    let release; const done = new Promise(resolve => { release = resolve; });
+          `    const first = reader.read();
+          `    const channel = {reader, writer, first, release, take}; channels.push(channel); if (ready) { ready(); ready = undefined; }
+          `    const closed = () => { const index = channels.indexOf(channel); if (index >= 0) channels.splice(index,1); take(); release(); };
+          `    first.then(part => { if (part.done) closed(); }, closed);
+          `    await done;
+          `    } finally { take(); }
+          `  } else {
+          `    if (request.startsWith('GET /unit-rotate ')) callbackToken = '8'.repeat(64);
+          `    if (request.startsWith('GET /unit-mark-retired ')) { retired = channels.splice(0); pool = {idle:0}; }
+          `    if (request.startsWith('GET /unit-close-retired ')) { await Promise.all(retired.map(async channel => { channel.release(); await channel.reader.cancel(); await channel.writer.abort(); })); retired = []; }
+          `    if (request.startsWith('GET /unit-callback?')) {
+          `      const host = new URL('http://unit' + request.split(' ')[1]).searchParams.get('host');
+          `      const innerPath = new URL('http://unit' + request.split(' ')[1]).searchParams.has('delay') ? '/slow' : '/';
+          `      let result; let expired = false; const deadline = scheduler.wait(innerPath === '/slow' ? 940000 : 5000).then(() => { expired = true; });
+          `      for (let attempt = 0; attempt < 32 && !expired; ++attempt) {
+          `        const channel = channels.shift();
+          `        if (!channel) { await Promise.race([new Promise(resolve => { ready = resolve; }), deadline]); continue; }
+          `        channel.take();
+          `        try {
+          `          const read = promise => Promise.race([promise, deadline.then(() => { throw new Error('Unit callback deadline exceeded'); })]);
+          `          await channel.writer.write(new TextEncoder().encode('CONNECT 203.0.113.1:80 HTTP/1.1\r\nHost: 203.0.113.1:80\r\nX-Hostname: ' + host + '\r\nX-Proto: http\r\nX-Open-Compute-Container-Callback: ' + callbackToken + '\r\n\r\n'));
+          `          let response = new TextDecoder().decode((await read(channel.first)).value);
+          `          while (!response.includes('\r\n\r\n')) { const part = await read(channel.reader.read()); if(part.done) throw new Error('Callback closed'); response += new TextDecoder().decode(part.value); }
+          `          if (!response.startsWith('HTTP/1.1 200 ')) throw new Error('Callback CONNECT rejected');
+          `          await channel.writer.write(new TextEncoder().encode('GET ' + innerPath + ' HTTP/1.1\r\nHost: ' + host + '\r\nConnection: close\r\n\r\n'));
+          `          let inner = ''; for (;;) { const part = await read(channel.reader.read()); if (part.done) break; inner += new TextDecoder().decode(part.value); const end = inner.indexOf('\r\n\r\n'); if (end >= 0) { const size = inner.slice(0,end).match(/content-length: (\d+)/i); if ((size && inner.length >= end+4+Number(size[1])) || /\r\n0\r\n\r\n$/.test(inner)) break; } } await channel.writer.close();
+          `          result = inner.slice(inner.indexOf('\r\n\r\n') + 4); if (/transfer-encoding: chunked/i.test(inner)) { let rest = result; result = ''; for (;;) { const end = rest.indexOf('\r\n'); const length = parseInt(rest.slice(0,end),16); if (!length) break; result += rest.slice(end+2,end+2+length); rest = rest.slice(end+2+length+2); } } break;
+          `        } catch {} finally { channel.release(); await channel.reader.cancel().catch(() => {}); await channel.writer.abort().catch(() => {}); }
+          `      }
+          `      const body = result ?? 'callback failed';
+          `      await writer.write(new TextEncoder().encode('HTTP/1.1 200 OK\r\nContent-Length: ' + body.length + '\r\n\r\n' + body));
+          `      await writer.close(); return;
+          `    }
+          `    if (request.startsWith('PUT /egress ')) { const config = JSON.parse(request.slice(headerEnd)); if (config.dns) dns = config.dns.allowHostnames; }
+          `    const body = request.startsWith('GET /ca ') ? 'unit protocol certificate' : request.startsWith('GET /unit-dns ') ? JSON.stringify(dns) : '';
+          `    await writer.write(new TextEncoder().encode('HTTP/1.1 200 OK\r\nContent-Length: ' + body.length + '\r\n\r\n' + body));
+          `    await writer.close();
+          `  }
+          `}};
+          `export default {connect(socket, env) { return env.objects.get(env.objects.idFromName('sidecar')).serve(socket.readable, socket.writable); }};
+        )],
+        bindings = [(name = "objects", durableObjectNamespace = "Sidecar")],
+        durableObjectNamespaces = [(className = "Sidecar", uniqueKey = "unit-sidecar")],
+        durableObjectStorage = (localDisk = "storage")
+      ))
+    ],
+    sockets = [
+      (name = "main", address = "test-addr", service = "host"),
+      (name = "docker", address = "docker-addr", service = "docker"),
+      (name = "sidecar", address = "127.0.0.1:39002", service = "sidecar", tcp = ())
+    ]
+  ))"_kj);
+}
+
+KJ_TEST("Server: Private Container named images are immutable and class scoped") {
+  TestServer test(R"((
+    extensions = [(modules = [
+      (name = "cloudflare-internal:open-compute-host-policy", internal = true,
+       esModule = "export default () => namespace => namespace;")
+    ])],
+    services = [
+      (name = "host", worker = (
+        compatibilityDate = "2026-09-08",
+        compatibilityFlags = ["experimental"],
+        modules = [(name = "host.js", esModule =
+          `import { DurableObject } from 'cloudflare:workers';
+          `const source = "import { DurableObject } from 'cloudflare:workers'; export class Tenant extends DurableObject { read() { const images = this.ctx.container.images; const value = images.api; images.api = 'mutated'; return {value, preserved: this.ctx.container.images.api === value}; } } export class Other extends DurableObject { read() { return this.ctx.container === undefined; } }";
+          `export class Host extends DurableObject {
+          `  async fetch(request) {
+          `    if (!this.child) {
+          `      const value = 'registry/' + new URL(request.url).pathname.slice(1) + '@sha256:' + 'b'.repeat(64);
+          `      const images = {api: value};
+          `      this.grant = this.env.factory.getContainer(this.ctx.facets, 'Tenant', async () => undefined, async () => { throw new Error('Unexpected capture'); }, images);
+          `      images.api = 'mutated after grant creation';
+          `      const loaded = this.env.loader.load({compatibilityDate:'2026-09-08', compatibilityFlags:[], mainModule:'tenant.js', modules:{'tenant.js':source}, env:{}, openComputePrivateEnv:{}, openComputeHostPolicy:true, openComputeContainer:this.grant, globalOutbound:this.env.outbound});
+          `      this.child = this.ctx.facets.get('tenant', () => ({class:loaded.getDurableObjectClass('Tenant'), id:'tenant'}));
+          `      this.other = this.ctx.facets.get('other', () => ({class:loaded.getDurableObjectClass('Other'), id:'other'}));
+          `    }
+          `    return new Response(JSON.stringify({images:await this.child.read(), other:await this.other.read()}));
+          `  }
+          `}
+          `export default {fetch(request, env) { return env.objects.get(env.objects.idFromName(new URL(request.url).pathname)).fetch(request); }};
+        )],
+        bindings = [
+          (name = "objects", durableObjectNamespace = "Host"),
+          (name = "factory", workerLoader = (factory = true)),
+          (name = "loader", workerLoader = ()),
+          (name = "outbound", service = "network")
+        ],
+        durableObjectNamespaces = [(className = "Host", uniqueKey = "named-images", enableSql = true)],
+        durableObjectStorage = (localDisk = "storage"),
+        containerEngine = (localDocker = (socketPath = "docker-addr",
+          containerEgressInterceptorImage = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")),
+        globalOutbound = "network"
+      )),
+      (name = "storage", disk = (path = "storage", writable = true)),
+      (name = "network", network = (allow = ["network", "local"], deny = ["unix", "unix-abstract"]))
+    ],
+    sockets = [(name = "main", address = "test-addr", service = "host")]
+  ))"_kj);
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto conn = test.connect("test-addr");
+  auto one = kj::str(R"({"images":{"value":"registry/one@sha256:)",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      R"(","preserved":true},"other":true})");
+  auto two = kj::str(R"({"images":{"value":"registry/two@sha256:)",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      R"(","preserved":true},"other":true})");
+  conn.httpGet200("/one", one);
+  conn.httpGet200("/two", two);
+  test.wait(12);
+  auto resumed = test.connect("test-addr");
+  resumed.httpGet200("/one", one);
+}
+
+KJ_TEST("Server: Automatic Container monitoring does not prevent inactivity") {
+  for (int64_t timeout: {1000, 120000}) {
+    TestServer test(hostContainerOwnerConfig(timeout, false, ExplicitMonitor::NO));
+    test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+    test.server.allowExperimental();
+    test.start();
+    auto first = test.connect("test-addr");
+    first.httpGet200("/first", "1:true:1");
+    auto live = test.connect("docker-addr");
+    live.httpGet200("/live-count", "2");
+    // Platform alarm repair performs a tenant RPC without calling a user fetch handler.
+    // A private tenant must retain its configured policy while its Root remains idle.
+    if (timeout == 120000) first.httpGet200("/repair", "2");
+    test.wait(25);
+    if (timeout == 120000) {
+      auto repaired = test.connect("test-addr");
+      repaired.httpGet200("/repair", "2");
+    }
+    test.wait(65);
+    auto observed = test.connect("docker-addr");
+    observed.httpGet200("/live-count", timeout == 1000 ? "0" : "2");
+    auto state = test.connect("test-addr");
+    if (timeout == 120000) state.httpGet200("/repair", "2");
+    state.httpGet200("/state",
+        timeout == 1000
+            ? R"({"running":false,"info":null})"
+            : R"({"running":true,"info":{"labels":{"owner":"tenant"},"image":"registry/owner@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}})");
+  }
+}
+
+KJ_TEST("Server: Host Container snapshot retains fresh owner I/O after lease policy") {
+  TestServer test(hostContainerOwnerConfig(0, false, ExplicitMonitor::YES, true));
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/first", "1:true:1");
+  conn.sendHttpGet("/snapshot-stream");
+  conn.recv(R"(
+    HTTP/1.1 200 OK
+    Transfer-Encoding: chunked
+
+    53
+    {"id":"ee2acc27-21e4-48a7-96f4-9790eb855d78","size":2850,"name":"owner-checkpoint"}
+    0
+
+  )"_blockquote);
+  conn.sendHttpGet("/directory-snapshot-stream");
+  conn.recv(R"(
+    HTTP/1.1 200 OK
+    Transfer-Encoding: chunked
+
+    65
+    {"id":"ee2acc27-21e4-48a7-96f4-9790eb855d78","size":2850,"dir":"/app/data","name":"owner-checkpoint"}
+    0
+
+  )"_blockquote);
+}
+
+KJ_TEST("Server: Host Container monitor retains its owner across the idle window") {
+  TestServer test(hostContainerOwnerConfig());
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/first", "1:true:1");
+  conn.httpGet200("/snapshot",
+      R"({"id":"ee2acc27-21e4-48a7-96f4-9790eb855d78","size":2850,"name":"owner-checkpoint"})");
+  test.wait(12);
+  auto next = test.connect("test-addr");
+  next.httpGet200("/", "1:true:2");
+  next.httpGet200("/replace", "1:true:3");
+  next.httpGet200("/snapshot",
+      R"({"id":"ee2acc27-21e4-48a7-96f4-9790eb855d78","size":2850,"name":"owner-checkpoint"})");
+  test.wait(12);
+  auto replaced = test.connect("test-addr");
+  replaced.httpGet200("/", "1:true:4");
+  replaced.send("GET /stop HTTP/1.1\r\nHost: test\r\n\r\n");
+  test.wait(1);
+  replaced.recv(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 9
+    Content-Type: text/plain;charset=UTF-8
+
+    1:false:5)"_blockquote);
+  test.wait(12);
+  auto stopped = test.connect("test-addr");
+  stopped.httpGet200("/", "2:false:6");
+  stopped.httpGet200("/start", "2:true:7");
+  test.wait(12);
+  auto resumed = test.connect("test-addr");
+  resumed.httpGet200("/", "2:true:8");
+
+  // Explicit abort retires the native owner just like Server teardown. The persisted provider,
+  // not the native owner or its retired callbacks, owns removal of an admitted lease.
+  resumed.httpGet200("/retire", "retired");
+  test.wait(1);
+  auto provider = test.connect("docker-addr");
+  provider.httpGet200("/shutdown-proof", "true:true");
+  provider.httpGet200("/process-proof", "4:3");
+  auto recovered = test.connect("test-addr");
+  recovered.httpGet200("/recover", "3:true:9");
+  auto preserved = test.connect("docker-addr");
+  preserved.httpGet200("/process-proof", "4:3");
+  test.wait(12);
+  auto recoveredIdle = test.connect("test-addr");
+  recoveredIdle.httpGet200("/", "3:true:10");
+}
+
+KJ_TEST("Server: Private Container inactivity survives idle and positively stops its lease") {
+  TestServer test(hostContainerOwnerConfig(2000));
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto first = test.connect("test-addr");
+  first.httpGet200("/first", "1:true:1");
+  test.wait(12);
+  auto active = test.connect("test-addr");
+  active.httpGet200("/", "1:true:2");
+  // Explicit tenant monitor() and SDK waitUntil stop retaining the actors after 15 minutes.
+  // Retain only the internal control context until the inactivity stop has positive authority.
+  test.wait(15 * 60 + 25);
+  auto stopped = test.connect("test-addr");
+  stopped.httpGet200("/", "2:false:3");
+  stopped.httpGet200("/start", "2:true:4");
+  // A reconstructed DO must configure the timeout again; the constructor above does so.
+  test.wait(15 * 60 + 25);
+  // The third host in the shared fixture models daemon recovery of an admitted lease. Its
+  // provider flag is deliberately live; the previous execution still has positive cleanup.
+  auto proof = test.connect("docker-addr");
+  proof.httpGet200("/shutdown-proof", "false:false");
+}
+
+KJ_TEST("Server: Active egress delays inactivity; unused reverse channels do not") {
+  TestServer test(hostContainerOwnerConfig(2000));
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto first = test.connect("test-addr");
+  first.httpGet200("/first", "1:true:1");
+  // A real callback arrives independently of the host's HTTP request. Its live tunnel must
+  // outlast the monitor's 15-minute owner hold.
+  test.wait(890);
+  auto before = test.connect("docker-addr");
+  before.httpGet200("/live-count", "2");
+  auto warm = test.connect("test-addr");
+  warm.sendHttpGet("/");
+  test.wait(1);
+  warm.recvHttp200("1:true:2");
+  auto callback = test.connect("127.0.0.1:39002");
+  callback.send("GET /unit-callback?host=first.invalid&delay=1 HTTP/1.1\r\nHost: test\r\n\r\n");
+  test.wait(13);
+  auto live = test.connect("docker-addr");
+  live.httpGet200("/live-count", "2");
+  test.wait(17);
+  callback.recv("HTTP/1.1 200 OK\nContent-Length: 13\n\nfirst.invalid");
+  test.wait(3);
+  auto gone = test.connect("docker-addr");
+  gone.httpGet200("/live-count", "0");
+}
+
+KJ_TEST("Server: Ordinary tenant waitUntil outlasts the monitor owner window") {
+  TestServer test(hostContainerOwnerConfig(2000));
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto first = test.connect("test-addr");
+  first.httpGet200("/first", "1:true:1");
+  test.wait(890);
+  auto background = test.connect("test-addr");
+  background.sendHttpGet("/background");
+  test.wait(1);
+  background.recvHttp200("1:true:2");
+  test.wait(13);
+  auto live = test.connect("docker-addr");
+  live.httpGet200("/live-count", "2");
+  test.wait(20);
+  auto gone = test.connect("docker-addr");
+  gone.httpGet200("/live-count", "0");
+}
+
+KJ_TEST("Server: Default Container inactivity positively stops without an explicit setter") {
+  TestServer test(hostContainerOwnerConfig(0, true));
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto first = test.connect("test-addr");
+  first.httpGet200("/first", "1:true:1");
+  test.wait(15 * 60 + 25);
+  auto stopped = test.connect("docker-addr");
+  stopped.httpGet200("/live-count", "0");
+  auto reconstructed = test.connect("test-addr");
+  reconstructed.httpGet200("/", "2:false:2");
+}
+
+KJ_TEST("Server: Host warm start registers callbacks for a previously constructed cold facet") {
+  TestServer test(hostContainerOwnerConfig());
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto cold = test.connect("test-addr");
+  cold.httpGet200("/", "1:false:1");
+  auto failed = test.connect("test-addr");
+  failed.httpGet200("/failed-warm", "unchanged");
+  // The existing tenant constructor observed running=false. The host start must retain official
+  // constructor-driven interception behavior without invoking a business request to prepare it.
+  auto started = test.connect("test-addr");
+  started.sendHttpGet("/warm");
+  test.wait(6);
+  started.recvHttp200("1:true:2");
+}
+
+KJ_TEST("Server: Old execution retirement preserves the current owner's outbound callbacks") {
+  TestServer test(hostContainerOwnerConfig());
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto first = test.connect("test-addr");
+  first.httpGet200("/first", "1:true:1");
+  // The provider retires A and admits B under the same owner/facet. Delay until A's monitor and
+  // callback references have ended, then verify B's actual HTTP response without re-registration.
+  auto replacement = test.connect("test-addr");
+  replacement.sendHttpGet("/swap-execution");
+  test.wait(8);
+  replacement.recvHttp200("1:true:2");
+  auto rotated = test.connect("test-addr");
+  rotated.httpGet200("/rotate", "1:true:3");
+  auto controlRotated = test.connect("test-addr");
+  controlRotated.httpGet200("/rotate-control", "1:true:4");
+}
+
+KJ_TEST("Server: Shared outbound mappings survive completed stop and client replacement") {
+  TestServer test(hostContainerOwnerConfig());
+  test.cwd->openSubdir(kj::Path({"storage"}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+  auto first = test.connect("test-addr");
+  first.httpGet200("/first", "1:true:1");
+  // Keep the tenant context and its registrations. Completion and the delayed old client may
+  // cancel their execution pipes, but neither owns the facet's outbound mappings.
+  auto replacement = test.connect("test-addr");
+  replacement.sendHttpGet("/swap-execution-public");
+  test.wait(8);
+  replacement.recvHttp200("1:true:2");
 }
 
 KJ_TEST("Server: named images and directory snapshots are not startup sources") {
@@ -7034,7 +7601,7 @@ KJ_TEST("Server: cache name is passed through to service") {
 // =======================================================================================
 // Test the test command
 
-KJ_TEST("Server: cache name is passed through to service") {
+KJ_TEST("Server: test command selects services and entrypoints") {
   kj::StringPtr config = R"((
     services = [
       ( name = "hello",
@@ -7539,6 +8106,82 @@ KJ_TEST("Server: bench groups can be larger than capnp's default traversal limit
   KJ_ASSERT(cases.size() == 1);
   KJ_EXPECT(cases[0].getStatus() == bench::BenchReport::Case::Status::OK, cases[0].getError());
   KJ_EXPECT(cases[0].getName().size() == 72 << 20);
+}
+
+KJ_TEST("Server: test completion retains headers for background service requests") {
+  TestServer test(R"((
+    services = [
+      (name = "probe", worker = (
+        compatibilityDate = "2026-09-08",
+        modules = [(name = "probe.js", esModule =
+          `export default {
+          `  async test(controller, env) {
+          `    await env.TARGET.begin();
+          `    throw new Error("intentional test failure");
+          `  }
+          `};
+        )],
+        bindings = [(name = "TARGET", service = (name = "target", entrypoint = "Target"))]
+      )),
+      (name = "target", worker = (
+        compatibilityDate = "2026-09-08",
+        modules = [(name = "target.js", esModule =
+          `import { WorkerEntrypoint } from "cloudflare:workers";
+          `export class Target extends WorkerEntrypoint {
+          `  begin() {
+          `    this.ctx.waitUntil((async () => {
+          `      await fetch("http://before/");
+          `      const response = await this.env.BACKEND.fetch("http://cleanup/", {
+          `        headers: { "x-cleanup": "owned" }
+          `      });
+          `      if (await response.text() !== "owned") throw new Error("headers lost");
+          `      await fetch("http://after/");
+          `    })());
+          `    return true;
+          `  }
+          `}
+        )],
+        bindings = [(name = "BACKEND", service = "backend")]
+      )),
+      (name = "backend", worker = (
+        compatibilityDate = "2026-09-08",
+        modules = [(name = "backend.js", esModule =
+          `export default { fetch(request) {
+          `  return new Response(request.headers.get("x-cleanup"));
+          `} };
+        )]
+      ))
+    ]
+  ))"_kj);
+  KJ_EXPECT_LOG(DBG, "[ TEST ] probe");
+  KJ_EXPECT_LOG(INFO, "Error: intentional test failure");
+  KJ_EXPECT_LOG(DBG, "[ FAIL ] probe");
+  KJ_EXPECT(!test.server.test(v8System, *test.config, "probe", "default").wait(test.ws));
+
+  // Release the parked subrequest only after the test coroutine has returned.
+  auto before = test.receiveInternetSubrequest("before");
+  before.recv(R"(
+    GET / HTTP/1.1
+    Host: before
+
+  )"_blockquote);
+  before.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+  auto after = test.receiveInternetSubrequest("after");
+  after.recv(R"(
+    GET / HTTP/1.1
+    Host: after
+
+  )"_blockquote);
+  after.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+  kj::yieldUntilQueueEmpty().wait(test.ws);
 }
 
 // =======================================================================================

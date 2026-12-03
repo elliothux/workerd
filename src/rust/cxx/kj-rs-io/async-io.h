@@ -28,9 +28,10 @@
 //
 // Scope: this is workerd's provider, not a drop-in for every KJ program (lib.rs, "Scope:
 // workerd's provider"). Throws UNIMPLEMENTED: newPipeThread(), wrapConnectingSocketFd(),
-// wrapListenSocketFd() with a caller-owned filter, capability streams (SCM_RIGHTS fd passing),
-// the raw getsockopt()/setsockopt() passthroughs. wrap*Fd take sockets
-// only, and the provider's pipes are socket pairs.
+// wrapListenSocketFd() with a caller-owned filter, capability-stream object passing, and the raw
+// getsockopt()/setsockopt() passthroughs and sending capabilities. Unix capability streams can
+// receive SCM_RIGHTS descriptors for host extensions; wrap*Fd take sockets only, and the
+// provider's pipes are socket pairs.
 
 #include "kj-rs-io/ffi.rs.h"
 #include "kj-rs-io/peer-filter.h"
@@ -86,6 +87,42 @@ class TokioAsyncIoStream final: public kj::AsyncIoStream {
 
   ::rust::Box<TokioStream> inner;
 };
+
+#if !_WIN32
+// A Unix-domain stream that can receive SCM_RIGHTS descriptors. Sending descriptors and passing
+// object capabilities are not used by workerd and remain explicitly unsupported.
+class TokioAsyncCapabilityStream final: public kj::AsyncCapabilityStream {
+ public:
+  explicit TokioAsyncCapabilityStream(::rust::Box<TokioStream> inner): inner(kj::mv(inner)) {}
+
+  kj::Promise<size_t> tryRead(void *buffer, size_t minBytes, size_t maxBytes) override;
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> buffer) override;
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override;
+  kj::Promise<void> whenWriteDisconnected() override;
+  void shutdownWrite() override;
+  void abortRead() override;
+  void getsockname(struct sockaddr *addr, kj::uint *length) override;
+  void getpeername(struct sockaddr *addr, kj::uint *length) override;
+  kj::Maybe<int> getFd() const override;
+
+  kj::Promise<void> writeWithFds(kj::ArrayPtr<const kj::byte> data,
+      kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> moreData,
+      kj::ArrayPtr<const int> fds) override;
+  kj::Promise<ReadResult> tryReadWithFds(
+      void *buffer, size_t minBytes, size_t maxBytes, kj::OwnFd *fdBuffer, size_t maxFds) override;
+  kj::Promise<void> writeWithStreams(kj::ArrayPtr<const kj::byte> data,
+      kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> moreData,
+      kj::Array<kj::Own<kj::AsyncCapabilityStream>> streams) override;
+  kj::Promise<ReadResult> tryReadWithStreams(void *buffer,
+      size_t minBytes,
+      size_t maxBytes,
+      kj::Own<kj::AsyncCapabilityStream> *streamBuffer,
+      size_t maxStreams) override;
+
+ private:
+  ::rust::Box<TokioStream> inner;
+};
+#endif
 
 // A kj::ConnectionReceiver backed by one or more native tokio listeners (one per socket address
 // the kj::NetworkAddress resolved to -- KJ's aggregate receiver). Rust accepts (retrying KJ's
@@ -190,8 +227,8 @@ class TokioNetwork final: public kj::Network {
 // flags verbatim to Rust, which applies the flags (dup when not taking ownership, CLOEXEC,
 // non-blocking) and converts the handle into a typed owner at the bridge entry point (ffi.rs).
 // Every wrap*Fd takes socket handles only, as kj's win32 provider defines them (lib.rs, "Scope");
-// wrapConnectingSocketFd throws UNIMPLEMENTED; wrapUnixSocketFd (capability streams) and
-// wrapDatagramSocketFd keep their default-throwing implementations.
+// wrapConnectingSocketFd throws UNIMPLEMENTED. Unix capability sockets receive SCM_RIGHTS;
+// wrapDatagramSocketFd keeps its default-throwing implementation.
 class TokioLowLevelAsyncIoProvider final: public kj::LowLevelAsyncIoProvider {
  public:
   explicit TokioLowLevelAsyncIoProvider(kj::Timer &timer): timer(timer) {}
@@ -199,6 +236,9 @@ class TokioLowLevelAsyncIoProvider final: public kj::LowLevelAsyncIoProvider {
   kj::Own<kj::AsyncInputStream> wrapInputFd(Fd fd, kj::uint flags) override;
   kj::Own<kj::AsyncOutputStream> wrapOutputFd(Fd fd, kj::uint flags) override;
   kj::Own<kj::AsyncIoStream> wrapSocketFd(Fd fd, kj::uint flags) override;
+#if !_WIN32
+  kj::Own<kj::AsyncCapabilityStream> wrapUnixSocketFd(Fd fd, kj::uint flags) override;
+#endif
   kj::Promise<kj::Own<kj::AsyncIoStream>> wrapConnectingSocketFd(
       Fd fd, const struct sockaddr *addr, kj::uint addrlen, kj::uint flags) override;
   // Only the allow-all filter KJ's two-argument overload passes is accepted (workerd's one

@@ -72,6 +72,11 @@ void configureContainerPrivileges(
     docker_api::Docker::ContainerCreateRequest::HostConfig::Builder hostConfig,
     const ContainerPrivileges& privileges);
 
+// The managed application shares the sidecar network namespace. Its process identity and control
+// credentials require explicit restart and packet-capture restrictions.
+void configureHostContainerSecurity(
+    docker_api::Docker::ContainerCreateRequest::HostConfig::Builder hostConfig);
+
 // Docker-based implementation that implements the rpc::Container::Server interface
 // so it can be used as a rpc::Container::Client via kj::refcounted<ContainerClient>().
 // This allows the Container JSG class to use Docker directly without knowing
@@ -86,6 +91,7 @@ class ContainerClient final: public rpc::Container::Server, public kj::Refcounte
       kj::Timer& timer,
       kj::Network& network,
       kj::Weak<WeakOwner<kj::Network&>> weakNetwork,
+      kj::Maybe<kj::Rc<IoChannelFactory::SubrequestChannel>> outbound,
       kj::String dockerPath,
       kj::String containerName,
       kj::Maybe<kj::String> imageName,
@@ -97,11 +103,49 @@ class ContainerClient final: public rpc::Container::Server, public kj::Refcounte
       ChannelTokenHandler& channelTokenHandler,
       ContainerPrivileges privileges);
 
+  // The owner can register outbound routes before a lease exists. The same state is used by
+  // the admitted native client, so staging never creates an engine object or another proxy.
+  struct EgressMapping;
+  class EgressState final: public kj::Refcounted {
+   public:
+    EgressState();
+    ~EgressState() noexcept(false);
+    void registerMapping(ChannelTokenHandler& tokens,
+        EgressProtocol protocol,
+        kj::StringPtr hostPort,
+        kj::ArrayPtr<const byte> token);
+    void registerMapping(EgressProtocol protocol,
+        kj::StringPtr hostPort,
+        kj::Rc<IoChannelFactory::SubrequestChannel> channel);
+    void revoke();
+    struct Data;
+    kj::Own<Data> data;
+
+   private:
+    void upsert(EgressMapping mapping);
+    friend class ContainerClient;
+  };
+
+  void setHostEgressState(kj::Own<EgressState> state);
+  kj::Promise<void> registerHostEgress(EgressProtocol protocol,
+      kj::StringPtr hostPort,
+      kj::Rc<IoChannelFactory::SubrequestChannel> channel);
+
   ~ContainerClient() noexcept(false);
 
-  // Starts best-effort Docker cleanup before this client is destroyed. This is used during
-  // graceful server shutdown, when cleanup can still use the server's network resources.
+  // Releases callbacks before owner teardown. Standalone Docker clients also remove their
+  // containers; private host leases remain owned by the persisted host authority.
   void shutdown();
+
+  // Cancel in-flight tenant callbacks and release old mappings while retaining the effective lease.
+  void revokeHostCallbacks();
+
+  // Replace provider generation credentials without changing the persisted execution identity.
+  void setHostCredentials(kj::String controlToken, kj::String callbackToken);
+
+  // Only live work holds the control owner's activity, never an idle capability or pool slot.
+  void setHostActivityFactory(kj::Function<kj::Own<void>()> factory);
+  kj::Own<void> startHostActivity();
 
   // Implement rpc::Container::Server interface
   kj::Promise<void> status(StatusContext context) override;
@@ -130,6 +174,7 @@ class ContainerClient final: public rpc::Container::Server, public kj::Refcounte
   kj::Network& network;
   // For cleanup that outlives this client.
   kj::Weak<WeakOwner<kj::Network&>> weakNetwork;
+  kj::Maybe<kj::Rc<IoChannelFactory::SubrequestChannel>> outbound;
   kj::String dockerPath;
   kj::String containerName;
   kj::String sidecarContainerName;
@@ -150,6 +195,10 @@ class ContainerClient final: public rpc::Container::Server, public kj::Refcounte
   // in-flight DELETE from the previous client has settled (either completed or been cancelled
   // via containerCleanupCanceler, in which case the .catch_() resolves it immediately).
   kj::ForkedPromise<void> pendingCleanup;
+
+  kj::Maybe<kj::Function<kj::Own<void>()>> hostActivityFactory;
+  kj::Maybe<kj::String> controlToken;
+  kj::Maybe<kj::String> callbackToken;
 
   static constexpr kj::StringPtr defaultEnv[] = {"CLOUDFLARE_COUNTRY_A2=XX"_kj,
     "CLOUDFLARE_DEPLOYMENT_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"_kj,
@@ -189,6 +238,30 @@ class ContainerClient final: public rpc::Container::Server, public kj::Refcounte
     bool running;
     uint32_t pid;
   };
+
+  struct PrivateExecResponse {
+    bool spawnFailed;
+    bool running;
+    bool drained;
+    int32_t pid;
+    kj::String startTicks;
+    kj::Maybe<int32_t> exitCode;
+  };
+
+  kj::Promise<void> privateExecControl(kj::StringPtr identity,
+      kj::StringPtr key,
+      kj::StringPtr operation,
+      uint32_t signal = 0,
+      uint16_t rows = 0,
+      uint16_t cols = 0);
+  kj::Promise<kj::Own<kj::AsyncIoStream>> openPrivateExecRun(
+      kj::StringPtr identity, kj::StringPtr key);
+  kj::Promise<PrivateExecResponse> readPrivateExecFrame(kj::AsyncInputStream& input);
+  kj::Promise<void> watchPrivateExec(kj::Own<kj::AsyncIoStream> connection,
+      int32_t pid,
+      kj::String startTicks,
+      kj::Own<kj::PromiseFulfiller<int32_t>> terminal);
+  kj::Promise<void> cleanupPrivateExec(kj::String identity, kj::String key);
 
   kj::Promise<kj::Maybe<InspectResponse>> inspectContainer();
 
@@ -251,12 +324,20 @@ class ContainerClient final: public rpc::Container::Server, public kj::Refcounte
   // Opaque implementation struct holding egress mappings. Defined in container-client.c++ to
   // avoid pulling heavy types (kj::OneOf, kj::CidrRange, kj::Vector) into the factory, which
   // includes this header.
-  struct EgressState;
   kj::Own<EgressState> egressState;
+  // Client retirement cancels its pipes without revoking the shared owner mappings.
+  kj::Canceler executionCallbacks;
+  kj::Promise<void> wrapCallbacks(kj::Promise<void> task);
 
-  // Insert or replace an egress mapping.
-  struct EgressMapping;
-  void upsertEgressMapping(EgressMapping mapping);
+  // Parse and redeem outbound routes once for both pre-start and running registration.
+  static EgressMapping prepareEgressMapping(ChannelTokenHandler& tokens,
+      EgressProtocol protocol,
+      kj::StringPtr hostPort,
+      kj::ArrayPtr<const byte> token);
+  static EgressMapping prepareEgressMapping(EgressProtocol protocol,
+      kj::StringPtr hostPort,
+      kj::Rc<IoChannelFactory::SubrequestChannel> channel);
+  kj::Promise<void> applyEgressMapping(EgressMapping mapping);
   kj::Vector<kj::String> getDnsAllowHostnames() const;
 
   // Find a matching egress mapping for the given destination address (host:port format).
@@ -294,6 +375,7 @@ class ContainerClient final: public rpc::Container::Server, public kj::Refcounte
 
   kj::Maybe<kj::Own<kj::HttpServer>> egressHttpServer;
   kj::Maybe<kj::Promise<void>> egressListenerTask;
+  kj::Maybe<kj::Promise<void>> reverseCallbackTask;
 
   uint16_t egressListenerPort = 0;
   kj::Maybe<uint16_t> sidecarIngressHostPort;
@@ -327,6 +409,9 @@ class ContainerClient final: public rpc::Container::Server, public kj::Refcounte
   // Ensure the egress listener and sidecar container are started exactly once.
   // Uses containerSidecarStarted as a guard. Called from both start() and setEgressHttp().
   kj::Promise<void> ensureSidecarStarted();
+  kj::Promise<kj::Own<kj::AsyncIoStream>> connectReverseCallback();
+  kj::Promise<void> serveReverseCallbacks(kj::Own<kj::AsyncIoStream> connection);
+  kj::Promise<void> ensureReverseCallbacks();
 };
 
 }  // namespace workerd::server

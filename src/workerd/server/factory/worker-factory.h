@@ -18,6 +18,7 @@
 
 #include <workerd/api/pyodide/pyodide.h>
 #include <workerd/io/async-trace.h>
+#include <workerd/io/dynamic-worker-limiter.h>
 #include <workerd/io/io-channels.h>
 #include <workerd/io/otlp-span-submitter.h>
 #include <workerd/io/request-tracker.h>
@@ -69,6 +70,10 @@ using ActorIdHandle = Worker::Actor::Id;
 // that fetches it. `factory_new_worker()` fetches the source and compiles the worker from it; the
 // capabilities in its `env` become the worker's own channel tables (`CompiledWorker::Impl`).
 using DynamicSource = kj::Function<kj::Promise<DynamicWorkerSource>()>;
+using LoaderAdmission = workerd::DynamicWorkerLimiter;
+using LoaderInvocationLease = kj::Own<void>;
+kj::Own<LoaderInvocationLease> acquire_loader_invocation(
+    const LoaderAdmission& admission, size_t isolateIdentity);
 // One request's metadata.
 using RequestMetadata = IoChannelFactory::SubrequestMetadata;
 // What a channel token is for: RPC, or Durable Object storage.
@@ -89,6 +94,8 @@ class SubrequestChannelHandle;
 class ActorClassChannelHandle;
 class RpcClient;
 struct WorkerSpec;
+struct InvocationLimits;
+struct IsolateEviction;
 struct WorkerInfo;
 struct ContainerRef;
 struct FacetStartInfo;
@@ -155,9 +162,13 @@ class WorkerFactory final: private ChannelTokenHandler::Resolver {
       kj::EntropySource& entropySource,
       kj::Filesystem& fs,
       kj::Own<Options> options,
-      ::rust::Vec<uint64_t> config);
+      ::rust::Vec<uint64_t> config,
+      kj::LowLevelAsyncIoProvider* hostExtensionIo = nullptr);
   ~WorkerFactory() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(WorkerFactory);
+
+  kj::Own<IoChannelFactory::HostExtensionChannel> createHostExtensionSession(
+      kj::String identity) const;
 
   class Impl;
   Impl& getImpl() const;
@@ -229,6 +240,11 @@ kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& fac
     const WorkerSpec& spec,
     kj::Maybe<uint32_t> configService,
     kj::Maybe<kj::Own<DynamicSource>> dynamicSource);
+kj::Promise<kj::Own<CompiledWorker>> factory_new_dynamic_worker(const WorkerFactory& factory,
+    const WorkerSpec& spec,
+    kj::Own<DynamicSource> source,
+    ::rust::Box<IsolateEviction> eviction,
+    bool inheritTails);
 kj::Promise<WorkerStartupTiming> factory_start_throwaway_worker(
     const WorkerFactory& factory, const WorkerSpec& spec, uint32_t configService);
 
@@ -251,6 +267,7 @@ class CompiledWorker final {
 bool factory_assets_navigation_prefers_asset_serving(
     const WorkerFactory& factory, uint32_t configService);
 WorkerInfo worker_info(const CompiledWorker& worker);
+::rust::Vec<uint8_t> worker_take_python_snapshot(const CompiledWorker& worker);
 void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals);
 void worker_set_otlp_exporter(
     const CompiledWorker& worker, kj::Maybe<const OtlpExporter&> exporter);
@@ -261,7 +278,8 @@ kj::Own<WorkerInterface> worker_start_request(const CompiledWorker& worker,
     kj::Maybe<const ActorHandle&> actor,
     ::rust::Box<ChannelFactory> channels,
     kj::Own<RequestMetadata> metadata,
-    ::rust::Box<WorkerInterfaceList> tails);
+    ::rust::Box<WorkerInterfaceList> tails,
+    kj::Maybe<const InvocationLimits&> limits);
 kj::Promise<void> worker_run_actor_on_hibernate(const CompiledWorker& worker,
     const ActorHandle& actor,
     ::rust::Str className,
@@ -290,6 +308,19 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
 // out counts as an active request until it is dropped, and the tracker's hooks tell the server
 // when the actor goes from idle to active and back. The handle's own reference is not counted, so
 // `Worker::Actor::isShared()` is "a request holds the actor".
+class HostContainerState: public kj::Refcounted {
+ public:
+  virtual ~HostContainerState() noexcept(false) = default;
+  virtual void active() = 0;
+  virtual void inactive() = 0;
+  virtual void revoke() = 0;
+  virtual bool retainsOwner() const = 0;
+};
+void host_container_state_active(const HostContainerState& state);
+void host_container_state_inactive(const HostContainerState& state);
+void host_container_state_revoke(const HostContainerState& state);
+bool host_container_state_retains_owner(const HostContainerState& state);
+
 class ActorHandle final {
  public:
   ActorHandle(kj::Own<Worker::Actor::FacetManager> hooks,
@@ -499,6 +530,9 @@ inline uint64_t request_not_delivered_detail_id() {
 inline uint64_t actor_predecessor_rejected_detail_id() {
   return jsg::ACTOR_PREDECESSOR_REJECTED_DETAIL_ID;
 }
+
+void factory_install_host_extension(const WorkerFactory& factory, int32_t fd);
+kj::Promise<void> factory_watch_host_extension(const WorkerFactory& factory);
 
 uint16_t factory_start_inspector(const WorkerFactory& factory, ::rust::Str address);
 

@@ -6,6 +6,7 @@
 
 // The private state behind worker-factory.h, shared by the factory's source files.
 
+#include "host-extension.h"
 #include "single-tenant-policy.h"
 #include "worker-factory.h"
 
@@ -15,6 +16,7 @@
 #include <workerd/server/container-client.h>
 #include <workerd/server/facet-tree-index.h>
 #include <workerd/server/server/bridge.rs.h>
+#include <workerd/server/standalone-resource-limits.h>
 #include <workerd/server/workerd.capnp.h>
 
 #include <capnp/rpc-twoparty.h>
@@ -129,6 +131,11 @@ class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
   // Set by factory_shutdown_containers: no actor may acquire a container client any more.
   bool containerShutdownStarted = false;
 
+  kj::LowLevelAsyncIoProvider* hostExtensionIo = nullptr;
+#if !_WIN32
+  kj::Maybe<kj::Own<HostExtensionBroker>> hostExtensionBroker;
+#endif
+
   // Background work no request owns: container cleanup, trace delivery, and the Rust server's
   // tasks (factory_spawn). Declared last, so that it is destroyed first: a task may hold anything
   // else here.
@@ -161,6 +168,9 @@ class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::Er
   kj::Own<capnp::MallocMessageBuilder> flagsArena;
   // A dynamic worker's source: its `env`, its tails and the content its script points into.
   kj::Maybe<DynamicWorkerSource> dynamicSource;
+  // Dynamic invocations share isolate health, but each IoContext owns its request budget.
+  kj::Maybe<kj::Rc<StandaloneIsolateLimitState>> isolateLimitState;
+  EffectiveResourceLimits requestLimits;
   // A dynamic worker's I/O channel tables, numbered as the runtime numbers channels: the
   // subrequest table starts with `IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT` slots for the
   // global outbound (or a null outbound when the source gave none), then the capabilities the
@@ -170,9 +180,15 @@ class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::Er
   kj::Vector<kj::Rc<IoChannelFactory::SubrequestChannel>> subrequestChannels;
   kj::Vector<kj::Rc<IoChannelFactory::ActorClassChannel>> actorClassChannels;
   kj::Vector<kj::Rc<IoChannelFactory::RpcChannel>> rpcChannels;
+  kj::Vector<kj::Own<IoChannelFactory::WorkerLoaderChannel>> workerLoaderChannels;
   kj::Maybe<kj::String> accessBlobHeader;
+  kj::Vector<kj::Own<IoChannelFactory::HostExtensionChannel>> hostExtensionChannels;
+  bool hasHostExtensionFactory = false;
   bool isDynamic = false;
+  bool inheritDynamicWorkerTails = false;
+  kj::Vector<kj::Own<IoChannelFactory::HostFacetChannel>> hostFacetChannels;
 
+  kj::Maybe<kj::Array<byte>> preparedPythonSnapshot;
   kj::Maybe<kj::Own<const Worker>> worker;
   // Held from compilation until `worker_set_ctx_exports()` fills the object in; none for a worker
   // whose script failed to compile.

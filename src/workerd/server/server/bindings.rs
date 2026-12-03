@@ -93,6 +93,8 @@ pub struct WorkerLoaderDesignator {
     pub name: String,
     /// Bindings with the same id share one loader.
     pub id: Option<String>,
+    pub factory: bool,
+    pub inherit_tails: bool,
 }
 
 /// A configured Workflow (`workflowsEngine.workflows`) the config's first pass found valid.
@@ -149,6 +151,7 @@ pub struct CompiledBindings {
     /// Worker-loader channels, indexed by channel number.
     pub worker_loaders: Vec<WorkerLoaderDesignator>,
     pub has_debug_port: bool,
+    pub has_host_extension_factory: bool,
     /// Config errors, without the `service <name>: ` prefix (the caller adds it).
     pub errors: Vec<String>,
     /// Config errors for bindings that name another service, paired with that target service.
@@ -475,7 +478,24 @@ impl Compiler<'_> {
                 if !self.experimental_feature("Worker loader") {
                     return Ok(false);
                 }
-                self.worker_loader(loader, name, global)?;
+                return self.worker_loader(loader, name, global);
+            }
+            Which::HostExtensionFactory(()) => {
+                if !self.experimental {
+                    self.error(
+                        "Host extension bindings require workerd's experimental mode.".to_owned(),
+                    );
+                    return Ok(false);
+                }
+                self.out.has_host_extension_factory = true;
+                global.set_host_extension_factory(0);
+            }
+            Which::OpenComputeQueueCodec(()) => {
+                if !self.experimental {
+                    self.error("Queue codec host bindings require experimental mode.".to_owned());
+                    return Ok(false);
+                }
+                global.set_queue_wire_codec(());
             }
             Which::WorkerdDebugPort(()) => {
                 if !self.experimental_feature("workerdDebugPort") {
@@ -595,7 +615,13 @@ impl Compiler<'_> {
         loader: binding::worker_loader::Reader<'_>,
         name: &str,
         mut global: global::Builder<'_>,
-    ) -> capnp::Result<()> {
+    ) -> capnp::Result<bool> {
+        let factory = loader.get_factory();
+        let inherit_tails = loader.get_inherit_tails();
+        if factory && inherit_tails {
+            self.error("Worker loader factories cannot inherit code tails.".to_owned());
+            return Ok(false);
+        }
         let id = if loader.has_id() {
             Some(loader.get_id()?.to_string()?)
         } else {
@@ -605,9 +631,15 @@ impl Compiler<'_> {
         self.out.worker_loaders.push(WorkerLoaderDesignator {
             name: id.clone().unwrap_or_else(|| name.to_owned()),
             id,
+            factory,
+            inherit_tails,
         });
-        global.set_worker_loader(channel);
-        Ok(())
+        if factory {
+            global.set_worker_loader_factory(channel);
+        } else {
+            global.set_worker_loader(channel);
+        }
+        Ok(true)
     }
 
     /// Takes the next subrequest channel for `designator`.

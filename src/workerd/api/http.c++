@@ -2577,7 +2577,7 @@ jsg::Promise<jsg::Ref<Response>> Fetcher::fetch(jsg::Lock& js,
   return fetchImpl(js, JSG_THIS, kj::mv(requestOrUrl), kj::mv(requestInit));
 }
 
-kj::Maybe<jsg::Ref<JsRpcProperty>> Fetcher::getRpcMethod(jsg::Lock& js, kj::String name) {
+kj::Maybe<jsg::Ref<JsRpcProperty>> Fetcher::getRpcProperty(jsg::Lock& js, kj::String name) {
   // This is like JsRpcStub::getRpcMethod(), but we also initiate a whole new JS RPC session
   // each time the method is called (handled by `getClientForOneCall()`, below).
 
@@ -2608,6 +2608,14 @@ kj::Maybe<jsg::Ref<JsRpcProperty>> Fetcher::getRpcMethod(jsg::Lock& js, kj::Stri
   }
 
   return getRpcMethodInternal(js, kj::mv(name));
+}
+
+kj::Maybe<jsg::JsValue> Fetcher::getRpcMethod(jsg::Lock& js, kj::String name) {
+  KJ_IF_SOME(property, getRpcProperty(js, kj::mv(name))) {
+    auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<JsRpcProperty>>());
+    return jsg::JsValue(handler.wrap(js, kj::mv(property)));
+  }
+  return kj::none;
 }
 
 kj::Maybe<jsg::Ref<JsRpcProperty>> Fetcher::getRpcMethodInternal(jsg::Lock& js, kj::String name) {
@@ -3132,6 +3140,10 @@ Fetcher::ClientWithTracing Fetcher::buildClient(IoContext& ioContext,
     return omitUserSpan ? ioContext.makeTraceSpanWithoutUserSpan(kj::mv(operationName))
                         : ioContext.makeUserTraceSpan(kj::mv(operationName));
   };
+  if (channelOrClientFactory.is<jsg::Ref<Fetcher>>()) {
+    return buildClient(ioContext, kj::mv(cfStr), kj::mv(operationName),
+        [](TraceContext&) -> kj::Maybe<SpanParent> { return kj::none; }, omitUserSpan);
+  }
   KJ_SWITCH_ONEOF(channelOrClientFactory) {
     KJ_CASE_ONEOF(channel, uint) {
       auto traceContext = makeTraceContext();
@@ -3144,7 +3156,8 @@ Fetcher::ClientWithTracing Fetcher::buildClient(IoContext& ioContext,
           [&](TraceContext& tracing, IoChannelFactory& ioChannelFactory) {
         return channel->startRequest({.cfBlobJson = kj::mv(cfStr),
             .parentSpan = tracing.getInternalSpanParent(),
-            .userSpanParent = tracing.getUserSpanParent()});
+            .userSpanParent = tracing.getUserSpanParent(),
+            .dynamicWorkerTails = ioContext.getDynamicWorkerTails()});
       }, {
         .inHouse = isInHouse,
         .wrapMetrics = !isInHouse,
@@ -3164,6 +3177,9 @@ Fetcher::ClientWithTracing Fetcher::buildClient(IoContext& ioContext,
       auto result = outgoingFactory->newSingleUseClient(ioContext, kj::mv(cfStr),
           [](TraceContext&) -> kj::Maybe<SpanParent> { return kj::none; });
       return wrapWithInnerSpan(kj::mv(result), kj::mv(operationName), omitUserSpan);
+    }
+    KJ_CASE_ONEOF(transport, jsg::Ref<Fetcher>) {
+      KJ_UNREACHABLE;
     }
   }
   KJ_UNREACHABLE;
@@ -3231,7 +3247,8 @@ Fetcher::ClientWithTracing Fetcher::buildClient(IoContext& ioContext,
           [&](TraceContext& tracing, IoChannelFactory& ioChannelFactory) {
         return channel->startRequest({.cfBlobJson = kj::mv(cfStr),
             .parentSpan = tracing.getInternalSpanParent(),
-            .userSpanParent = kj::mv(propagatedUserSpanParent)});
+            .userSpanParent = kj::mv(propagatedUserSpanParent),
+            .dynamicWorkerTails = ioContext.getDynamicWorkerTails()});
       }, {
         .inHouse = isInHouse,
         .wrapMetrics = !isInHouse,
@@ -3259,6 +3276,28 @@ Fetcher::ClientWithTracing Fetcher::buildClient(IoContext& ioContext,
       });
       return ClientWithTracing{kj::mv(result.client), kj::mv(traceContext)};
     }
+    KJ_CASE_ONEOF(transport, jsg::Ref<Fetcher>) {
+      auto traceContext = omitUserSpan
+          ? ioContext.makeTraceSpanWithoutUserSpan(kj::mv(operationName))
+          : ioContext.makeUserTraceSpan(kj::mv(operationName));
+      auto userSpanParent = traceContext.getUserSpanParent();
+      KJ_IF_SOME(parent, makeUserSpanParent(traceContext)) {
+        userSpanParent = kj::mv(parent);
+      }
+      auto channel = transport->getSubrequestChannel(ioContext);
+      auto client = ioContext.getSubrequestNoChecks(
+          [&](TraceContext& tracing, IoChannelFactory&) {
+        return channel->startRequest({.cfBlobJson = kj::mv(cfStr),
+            .parentSpan = tracing.getInternalSpanParent(),
+            .userSpanParent = kj::mv(userSpanParent),
+            .dynamicWorkerTails = ioContext.getDynamicWorkerTails()});
+      }, {
+        .inHouse = true,
+        .wrapMetrics = false,
+        .existingTraceContext = traceContext,
+      }, CountSubrequest::NO);
+      return ClientWithTracing{client.attach(kj::mv(channel)), kj::mv(traceContext)};
+    }
   }
   KJ_UNREACHABLE;
 }
@@ -3276,6 +3315,9 @@ kj::Rc<IoChannelFactory::SubrequestChannel> Fetcher::getSubrequestChannel(IoCont
     }
     KJ_CASE_ONEOF(outgoingFactory, kj::Own<CrossContextOutgoingFactory>) {
       return outgoingFactory->getSubrequestChannel(ioContext);
+    }
+    KJ_CASE_ONEOF(transport, jsg::Ref<Fetcher>) {
+      JSG_FAIL_REQUIRE(TypeError, "Private control transports cannot be transferred.");
     }
   }
   KJ_UNREACHABLE;

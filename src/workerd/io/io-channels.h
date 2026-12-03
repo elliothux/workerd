@@ -6,6 +6,7 @@
 
 #include <workerd/io/actor-id.h>
 #include <workerd/io/compatibility-date.capnp.h>
+#include <workerd/io/container.capnp.h>
 #include <workerd/io/frankenvalue.h>
 #include <workerd/io/io-util.h>
 #include <workerd/io/trace.h>
@@ -25,6 +26,68 @@ class Network;
 namespace workerd {
 
 class WorkerInterface;
+
+// Safe presentation supplied by the same immutable lease authority as execution credentials.
+struct HostContainerLabel {
+  kj::String name;
+  kj::String value;
+  JSG_STRUCT(name, value);
+};
+struct HostContainerInspection {
+  kj::String image;
+  kj::Array<HostContainerLabel> labels;
+  JSG_STRUCT(image, labels);
+
+  HostContainerInspection clone() const {
+    auto copy = kj::heapArrayBuilder<HostContainerLabel>(labels.size());
+    for (auto& label: labels)
+      copy.add(HostContainerLabel{kj::str(label.name), kj::str(label.value)});
+    return {kj::str(image), copy.finish()};
+  }
+};
+
+// Host-issued immutable execution identity. It has no tenant or RPC serialization.
+struct HostContainerLease {
+  kj::String leaseKey;
+  kj::String imageRef;
+  kj::String providerContractSha256;
+  kj::String controlToken;
+  kj::String callbackToken;
+  kj::String nativeStartupJson;
+  HostContainerInspection inspection;
+
+  JSG_STRUCT(leaseKey,
+      imageRef,
+      providerContractSha256,
+      controlToken,
+      callbackToken,
+      nativeStartupJson,
+      inspection);
+};
+
+using ResolveHostContainerLease =
+    kj::Function<kj::Promise<kj::Maybe<HostContainerLease>>(bool start,
+        bool stop,
+        bool completed,
+        kj::String startup,
+        kj::String expectedLeaseKey,
+        bool monitor)>;
+
+// Only metadata crosses the host boundary; the daemon owns snapshot bytes and persistence.
+struct HostContainerSnapshot {
+  kj::String id;
+  double size;
+  jsg::Optional<kj::String> name;
+
+  jsg::Optional<kj::String> dir = kj::none;
+
+  JSG_STRUCT(id, size, name, dir);
+};
+
+using CaptureHostContainerSnapshot = kj::Function<kj::Promise<HostContainerSnapshot>(
+    kj::String expectedLeaseKey, kj::Maybe<kj::String> name, kj::Maybe<kj::String> directory)>;
+
+class HostContainerOwner;
 
 // Indicates whether the target worker of a stub had the `allow_irrevocable_stub_storage` compat
 // flag enabled when the stub was minted. Only stubs minted from `ctx.exports` ("loopback")
@@ -164,6 +227,8 @@ class IoChannelFactory: public virtual kj::Refcounted {
 
   // Contains metadata attached to an outgoing subrequest from a worker, independent of the type
   // of request.
+  class SubrequestChannel;
+
   struct SubrequestMetadata {
     // The `request.cf` blob, JSON-encoded.
     kj::Maybe<kj::String> cfBlobJson;
@@ -222,6 +287,10 @@ class IoChannelFactory: public virtual kj::Refcounted {
 
     // Address of the client as IP:port on whose behalf this request is being made.
     kj::Maybe<kj::String> clientAddress;
+
+    // Process-local host collectors inherited only by dynamic workers. This is a capability,
+    // never a tenant header, serialized token, or part of the cached WorkerCode.
+    kj::Array<kj::Rc<SubrequestChannel>> dynamicWorkerTails;
   };
 
   // Parameters that can influence the version of a worker that is used to serve a subrequest.
@@ -501,6 +570,114 @@ class IoChannelFactory: public virtual kj::Refcounted {
     JSG_FAIL_REQUIRE(Error, "Dynamic worker loading is not supported by this runtime.");
   }
 
+  // Process-local authority to load Workers in one namespace. This capability can be placed in
+  // a dynamic env but has no RPC or persistent token representation. Transfer implementations
+  // may attenuate the returned capability, e.g. disallowing further delegation.
+  class WorkerLoaderChannel: public kj::Refcounted, public Frankenvalue::CapTableEntry {
+   public:
+    kj::Own<CapTableEntry> clone() override final {
+      return kj::addRef(*this);
+    }
+
+    virtual kj::Own<WorkerStubChannel> loadIsolate(kj::Maybe<kj::String> name,
+        kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) = 0;
+    virtual kj::Own<WorkerLoaderChannel> forTransfer() = 0;
+  };
+
+  // Resolve a loader received through dynamic env. The index is assigned by the host's env
+  // rewrite, never read from tenant input.
+  virtual kj::Own<WorkerLoaderChannel> getWorkerLoaderChannel(uint channel) {
+    JSG_FAIL_REQUIRE(Error, "Worker loader delegation is not supported by this runtime.");
+  }
+
+  // Host-owned facet creation, delegated only to a trusted dynamic wrapper. The class is
+  // supplied locally; no dynamic ActorClass RPC or persistent token is needed.
+  class HostFacetChannel: public kj::Refcounted, public Frankenvalue::CapTableEntry {
+   public:
+    kj::Own<CapTableEntry> clone() override final {
+      return kj::addRef(*this);
+    }
+    virtual kj::Rc<ActorChannel> getFacet(
+        kj::String name, uint depth, kj::String id, kj::Rc<ActorClassChannel> actorClass) = 0;
+    virtual void revoke() = 0;
+  };
+
+  // Ephemeral Container callbacks stay within their host-owned tenant facet.
+  class HostContainerEgressRegistrar: public kj::Refcounted {
+   public:
+    virtual kj::Promise<void> registerEgress(
+        uint16_t methodId, kj::String hostPort, kj::Rc<SubrequestChannel> channel) = 0;
+  };
+  struct HostContainerAttachment {
+    rpc::Container::Client client;
+    kj::Own<HostContainerEgressRegistrar> egress;
+  };
+
+  // Process-local grant for one declared class in the trusted host's tenant facet.
+  class HostContainerChannel: public kj::Refcounted {
+   public:
+    virtual HostContainerAttachment attach(
+        HostContainerOwner& owner, kj::Rc<SubrequestChannel> outbound) = 0;
+    virtual kj::Promise<void> start() = 0;
+    virtual kj::StringPtr getClassName() const = 0;
+    virtual jsg::Dict<kj::String> getImages() const = 0;
+    virtual void revoke() = 0;
+  };
+
+  virtual kj::Own<HostFacetChannel> getHostFacetChannel(uint channel) {
+    JSG_FAIL_REQUIRE(Error, "Host facet delegation is not supported by this runtime.");
+  }
+
+  // A process-local session to an operator-configured native extension. It has no token or RPC
+  // representation and can only be delegated once through a dynamic Worker's env.
+  class HostExtensionChannel: public kj::Refcounted, public Frankenvalue::CapTableEntry {
+   public:
+    struct ReadResult {
+      kj::Array<byte> payload;
+      bool eof;
+    };
+
+    class Stream: public kj::Refcounted {
+     public:
+      virtual kj::Promise<ReadResult> read(uint32_t maxBytes) = 0;
+      virtual void cancel() = 0;
+    };
+
+    kj::Own<CapTableEntry> clone() override final {
+      return kj::addRef(*this);
+    }
+    virtual kj::Promise<kj::Array<byte>> call(uint32_t method, kj::Array<byte> payload) = 0;
+    virtual kj::Promise<kj::Own<Stream>> openStream(uint32_t method, kj::Array<byte> payload) = 0;
+  };
+
+  virtual kj::Own<HostExtensionChannel> getHostExtensionChannel(uint channel) {
+    JSG_FAIL_REQUIRE(Error, "Host extensions are not supported by this runtime.");
+  }
+  virtual kj::Own<HostExtensionChannel> createHostExtensionSession(
+      uint factoryChannel, kj::String identity) {
+    JSG_FAIL_REQUIRE(Error, "Host extension factories are not supported by this runtime.");
+  }
+
+  // Only trusted static factory bindings can create or revoke namespaces. The returned loader
+  // can be delegated once; it does not grant access to this factory or its namespace keys.
+  virtual kj::Own<WorkerLoaderChannel> createWorkerLoaderNamespace(
+      uint factoryChannel, kj::String name) {
+    JSG_FAIL_REQUIRE(Error, "Worker loader factories are not supported by this runtime.");
+  }
+  virtual void revokeWorkerLoaderNamespace(uint factoryChannel, kj::String name) {
+    JSG_FAIL_REQUIRE(Error, "Worker loader factories are not supported by this runtime.");
+  }
+  virtual void revokeWorkerLoaderNamespacePrefix(uint factoryChannel, kj::String prefix) {
+    JSG_FAIL_REQUIRE(Error, "Worker loader factories are not supported by this runtime.");
+  }
+
+  // Host-only request decoration. Collector identity stays outside the cached WorkerCode.
+  virtual kj::Rc<SubrequestChannel> wrapWorkerLoaderEntrypoint(uint factoryChannel,
+      kj::Rc<SubrequestChannel> entrypoint,
+      kj::Array<kj::Rc<SubrequestChannel>> tails) {
+    JSG_FAIL_REQUIRE(Error, "Worker loader factories are not supported by this runtime.");
+  }
+
   // Get the network for connecting to workerd debug ports.
   // This is used by the workerdDebugPort binding to connect to remote workerd instances.
   virtual kj::Network& getWorkerdDebugPortNetwork() {
@@ -568,8 +745,9 @@ class IoChannelFactory: public virtual kj::Refcounted {
 // ResourceLimits provides a means to control the resource allocation for a worker stage via a
 // set of optionally overridden parameters.
 struct ResourceLimits {
-  jsg::Optional<uint32_t> cpuMs;
-  jsg::Optional<uint32_t> subRequests;
+  // Keep the JS number intact until range validation. Integer conversion can truncate or wrap it.
+  jsg::Optional<double> cpuMs;
+  jsg::Optional<double> subRequests;
 
   JSG_STRUCT(cpuMs, subRequests);
 
@@ -584,6 +762,11 @@ struct ResourceLimits {
 // any requests sent to the Worker will fail, propagating the exception.
 class WorkerStubChannel: public kj::Refcounted {
  public:
+  // Private deploy-time operation; ordinary Worker stubs cannot return interpreter memory.
+  virtual kj::Promise<kj::Array<byte>> takePythonSnapshot() {
+    JSG_FAIL_REQUIRE(Error, "Python preparation is not supported by this runtime.");
+  }
+
   // As with IoChannelFactory::getSubrequestChannel(), the non-virtual method waits for `props` to
   // resolve first, then calls the virtual method.
   kj::Rc<IoChannelFactory::SubrequestChannel> getEntrypoint(
@@ -602,6 +785,41 @@ class WorkerStubChannel: public kj::Refcounted {
 };
 
 // Source code needed to dynamically load a Worker.
+class HostContainerOwner {
+ public:
+  virtual ~HostContainerOwner() noexcept(false) = default;
+  virtual void revokeHostContainerCallbacks(
+      kj::Maybe<const IoChannelFactory::HostContainerChannel&> = kj::none) {}
+  virtual void requireHostContainerGrant(const IoChannelFactory::HostContainerChannel&) {
+    JSG_FAIL_REQUIRE(Error, "Native Container attachment is unavailable.");
+  }
+  virtual kj::Promise<void> ensureHostContainerAttached(
+      const IoChannelFactory::HostContainerChannel&) {
+    JSG_FAIL_REQUIRE(Error, "Native Container attachment is unavailable.");
+  }
+
+  virtual kj::Promise<void> hostContainerStarted(
+      const IoChannelFactory::HostContainerChannel&, kj::Maybe<kj::StringPtr>) {
+    JSG_FAIL_REQUIRE(Error, "Native Container attachment is unavailable.");
+  }
+
+  virtual void setHostContainerEgressRegistrar(
+      kj::Own<IoChannelFactory::HostContainerEgressRegistrar> registrar) {
+    JSG_FAIL_REQUIRE(Error, "Native Container attachment is unavailable.");
+  }
+  virtual kj::Maybe<kj::Own<IoChannelFactory::HostContainerEgressRegistrar>>
+  getHostContainerEgressRegistrar() {
+    return kj::none;
+  }
+
+  virtual IoChannelFactory::HostContainerAttachment attachHostContainer(HostContainerOwner& owner,
+      ResolveHostContainerLease resolve,
+      CaptureHostContainerSnapshot capture,
+      kj::Rc<IoChannelFactory::SubrequestChannel> outbound) {
+    JSG_FAIL_REQUIRE(Error, "Native Container attachment is unavailable.");
+  }
+};
+
 struct DynamicWorkerSource {
   WorkerSource source;
   CompatibilityFlags::Reader compatibilityFlags;
@@ -612,8 +830,24 @@ struct DynamicWorkerSource {
   // a `Frankenvalue` (which should eventually include all binding types, RPC stubs, etc.).
   Frankenvalue env;
 
+  // Handler-only bindings for wrappers that keep transport capabilities out of
+  // the importable env. Standard WorkerCode.env remains unchanged.
+  Frankenvalue privateEnv;
+
+  // Fixed config-owned policy receives privateEnv without exposing it to tenant handlers.
+  bool hostPolicy = false;
+
+  kj::Maybe<kj::Own<IoChannelFactory::HostContainerChannel>> hostContainer;
+
+  // Host-authenticated dedicated Python snapshot; absent for ordinary Dynamic Workers.
+  kj::Maybe<kj::Array<const byte>> pythonSnapshot;
+  bool preparePython = false;
+
   // Where should global fetch() (and connect()) be sent?
   kj::Maybe<kj::Rc<IoChannelFactory::SubrequestChannel>> globalOutbound;
+
+  // Host-owned backend for the native Cache API, absent for unconfigured dynamic workers.
+  kj::Maybe<kj::Rc<IoChannelFactory::SubrequestChannel>> cacheApiOutbound;
 
   // Tail workers that should receive tail events for invocations of the dynamic worker.
   kj::Array<kj::Rc<IoChannelFactory::SubrequestChannel>> tails;
@@ -640,7 +874,17 @@ struct DynamicWorkerSource {
       .compatibilityFlags = compatibilityFlags,
       .limits = limits.map([](auto& limits) { return limits.clone(); }),
       .env = env.clone(),
+      .privateEnv = privateEnv.clone(),
+      .hostPolicy = hostPolicy,
+      .hostContainer = hostContainer.map(
+          [](kj::Own<IoChannelFactory::HostContainerChannel>& channel) {
+        return kj::addRef(*channel);
+      }),
+      .pythonSnapshot =
+          pythonSnapshot.map([](auto& snapshot) { return kj::heapArray<const byte>(snapshot); }),
+      .preparePython = preparePython,
       .globalOutbound = globalOutbound.clone(),
+      .cacheApiOutbound = cacheApiOutbound.clone(),
       .tails = KJ_MAP(t, tails) { return t.addRef(); },
       .streamingTails = KJ_MAP(t, streamingTails) { return t.addRef(); },
       .ownContent = kj::mv(newOwnContent),
@@ -663,6 +907,9 @@ class IoChannelCapTableEntry final: public Frankenvalue::CapTableEntry {
     SUBREQUEST,
     ACTOR_CLASS,
     RPC,
+    WORKER_LOADER,
+    HOST_FACETS,
+    HOST_EXTENSION,
   };
 
   IoChannelCapTableEntry(Type type, uint channel): type(type), channel(channel) {}

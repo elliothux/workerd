@@ -55,7 +55,7 @@ use crate::channels::TokenUsage;
 use crate::channels::WorkerEntrypoint;
 use crate::channels::WorkerInterface;
 use crate::channels::WorkerInterfaceList;
-use crate::channels::WorkerStub;
+use crate::channels::attach;
 use crate::cluster::ClusterNode;
 use crate::config::Factory;
 use crate::config::Reporter;
@@ -63,7 +63,9 @@ use crate::config::Server;
 use crate::config::capnp_error;
 use crate::config::invalid_config_error;
 use crate::config::text;
+use crate::loader::LoaderGrant;
 use crate::loader::WorkerLoaderNamespace;
+use crate::loader::WorkerStub;
 use crate::loader::dynamic_transfer_error;
 
 /// What the link stage resolves for a worker: every designator its config names, and the loopback
@@ -116,6 +118,8 @@ pub struct WorkerService {
     factory: Rc<Factory>,
     /// The service's name in the config; none for a dynamic worker, which no token can name.
     service_name: Option<String>,
+    // A linked loopback template cannot own the loader stub that owns this service.
+    dynamic_owner: Option<Weak<WorkerStub>>,
     worker: KjOwn<ffi::CompiledWorker>,
     /// Under `workerd bench`, a config worker's index in the config's services and the spec it
     /// was compiled from, from which throwaway copies are compiled to time startup. None
@@ -193,6 +197,7 @@ impl WorkerService {
             name: name.to_owned(),
             inbound_listeners,
             globals: std::mem::take(&mut bindings.globals),
+            has_host_extension_factory: bindings.has_host_extension_factory,
             access_blob_header: access_blob_header.into(),
         };
         let compiled = ffi::factory_new_worker(
@@ -236,6 +241,7 @@ impl WorkerService {
         let this = Rc::new(Self {
             factory,
             service_name: Some(name.to_owned()),
+            dynamic_owner: None,
             worker: compiled,
             config_spec,
             default_handlers,
@@ -286,17 +292,25 @@ impl WorkerService {
         name: String,
         source: KjOwn<DynamicSource>,
         server: Weak<Server>,
-        abort_isolate: Box<dyn Fn()>,
+        abort_isolate: crate::loader::IsolateEviction,
+        inherit_tails: bool,
+        owner: Weak<WorkerStub>,
     ) -> Result<Rc<Self>> {
         let spec = ffi::WorkerSpec {
             name,
             inbound_listeners: Vec::new(),
             globals: Vec::new(),
+            has_host_extension_factory: false,
             access_blob_header: KjMaybe::None,
         };
-        let compiled =
-            ffi::factory_new_worker(factory.raw(), &spec, KjMaybe::None, KjMaybe::Some(source))
-                .await?;
+        let compiled = ffi::factory_new_dynamic_worker(
+            factory.raw(),
+            &spec,
+            source,
+            Box::new(abort_isolate.clone()),
+            inherit_tails,
+        )
+        .await?;
 
         let info = ffi::worker_info(&compiled);
         if !info.errors.is_empty() {
@@ -332,6 +346,7 @@ impl WorkerService {
         let this = Rc::new(Self {
             factory,
             service_name: None,
+            dynamic_owner: Some(owner),
             worker: compiled,
             config_spec: None,
             default_handlers,
@@ -370,7 +385,7 @@ impl WorkerService {
                 access_binding_channel: None,
                 has_debug_port: false,
                 server,
-                abort_isolate: Some(abort_isolate),
+                abort_isolate: Some(Box::new(move || abort_isolate.evict())),
             },
             None,
         )?;
@@ -479,6 +494,7 @@ impl WorkerService {
                 class_name: class_name.clone(),
                 props: None,
                 persistent: false,
+                limits: None,
             });
             let namespace = ActorNamespace::new(
                 Rc::clone(&self.factory),
@@ -538,6 +554,10 @@ impl WorkerService {
         self.service_name
             .as_deref()
             .ok_or_else(dynamic_transfer_error)
+    }
+
+    pub(crate) fn take_python_snapshot(&self) -> Result<Vec<u8>> {
+        ffi::worker_take_python_snapshot(&self.worker).map_err(Into::into)
     }
 
     /// Whether channel tokens to this worker may be stored (`allow_irrevocable_stub_storage`).
@@ -646,6 +666,16 @@ impl WorkerService {
         props: Option<KjOwn<Frankenvalue>>,
         persistent: Persistent,
     ) -> Option<Rc<dyn Channel>> {
+        self.entrypoint_with_limits(name, props, persistent, None)
+    }
+
+    pub(crate) fn entrypoint_with_limits(
+        self: &Rc<Self>,
+        name: Option<&str>,
+        props: Option<KjOwn<Frankenvalue>>,
+        persistent: Persistent,
+        limits: Option<Rc<ffi::InvocationLimits>>,
+    ) -> Option<Rc<dyn Channel>> {
         let entrypoint = if let Some(name) = name {
             // A Durable Object class named as an entrypoint is accepted, with no handlers:
             // calls to it fail at runtime.
@@ -663,6 +693,8 @@ impl WorkerService {
             entrypoint,
             props,
             persistent,
+            scoped_owner: None,
+            limits,
         }))
     }
 
@@ -674,6 +706,8 @@ impl WorkerService {
             entrypoint: None,
             props: None,
             persistent: false,
+            scoped_owner: None,
+            limits: None,
         })
     }
 
@@ -698,6 +732,8 @@ impl WorkerService {
             entrypoint: name.map(str::to_owned),
             props: None,
             persistent: false,
+            scoped_owner: None,
+            limits: None,
         }))
     }
 
@@ -710,6 +746,16 @@ impl WorkerService {
         props: Option<KjOwn<Frankenvalue>>,
         persistent: Persistent,
     ) -> Option<Rc<dyn ActorClass>> {
+        self.actor_class_with_limits(name, props, persistent, None)
+    }
+
+    pub(crate) fn actor_class_with_limits(
+        self: &Rc<Self>,
+        name: Option<&str>,
+        props: Option<KjOwn<Frankenvalue>>,
+        persistent: Persistent,
+        limits: Option<Rc<ffi::InvocationLimits>>,
+    ) -> Option<Rc<dyn ActorClass>> {
         let class_name = self
             .actor_classes
             .iter()
@@ -719,6 +765,7 @@ impl WorkerService {
             class_name: class_name.clone(),
             props,
             persistent,
+            limits,
         }))
     }
 
@@ -795,6 +842,18 @@ impl WorkerService {
         metadata: KjOwn<RequestMetadata>,
         is_tracer: bool,
     ) -> Result<KjOwn<WorkerInterface>> {
+        self.start_request_with_limits(entrypoint, props, actor, metadata, is_tracer, None)
+    }
+
+    fn start_request_with_limits(
+        &self,
+        entrypoint: Option<&str>,
+        props: Option<KjOwn<Frankenvalue>>,
+        actor: Option<&ffi::ActorHandle>,
+        metadata: KjOwn<RequestMetadata>,
+        is_tracer: bool,
+        limits: Option<&ffi::InvocationLimits>,
+    ) -> Result<KjOwn<WorkerInterface>> {
         if self.broken.get() {
             return Err(invalid_config_error());
         }
@@ -816,6 +875,7 @@ impl WorkerService {
             Box::new(ChannelFactory(channels)),
             metadata,
             WorkerInterfaceList::new(tails),
+            limits.into(),
         )
         .map_err(Into::into)
     }
@@ -891,6 +951,8 @@ struct EntrypointChannel {
     entrypoint: Option<String>,
     props: Option<KjOwn<Frankenvalue>>,
     persistent: Persistent,
+    scoped_owner: Option<Rc<WorkerStub>>,
+    limits: Option<Rc<ffi::InvocationLimits>>,
 }
 
 impl Channel for EntrypointChannel {
@@ -903,11 +965,32 @@ impl Channel for EntrypointChannel {
         ffi::request_metadata_set_from_persistent_stub(metadata.as_mut(), self.persistent);
         // A template called without props runs with empty props.
         let props = self.props.as_deref().map(ffi::frankenvalue_clone);
-        self.worker
-            .start_request(self.entrypoint.as_deref(), props, None, metadata, false)
+        let owner = self
+            .worker
+            .dynamic_owner
+            .as_ref()
+            .map(WorkerStub::retain)
+            .transpose()?;
+        let request = self.worker.start_request_with_limits(
+            self.entrypoint.as_deref(),
+            props,
+            None,
+            metadata,
+            false,
+            self.limits.as_deref(),
+        )?;
+        Ok(match owner {
+            Some(owner) => attach(request, owner),
+            None => request,
+        })
     }
 
     fn require_allows_transfer(&self) -> Result<()> {
+        // A specialized dynamic loopback can enter a local env cap table. Tokens still
+        // require a named static worker.
+        if let Some(owner) = &self.scoped_owner {
+            return owner.require_active();
+        }
         self.worker.transferable_name().map(drop)
     }
 
@@ -934,6 +1017,13 @@ impl Channel for EntrypointChannel {
             entrypoint: self.entrypoint.clone(),
             props: Some(props),
             persistent,
+            scoped_owner: self
+                .worker
+                .dynamic_owner
+                .as_ref()
+                .map(WorkerStub::retain)
+                .transpose()?,
+            limits: self.limits.clone(),
         }))
     }
 
@@ -953,6 +1043,7 @@ struct ActorClassImpl {
     class_name: String,
     props: Option<KjOwn<Frankenvalue>>,
     persistent: Persistent,
+    limits: Option<Rc<ffi::InvocationLimits>>,
 }
 
 impl ActorClass for ActorClassImpl {
@@ -982,8 +1073,14 @@ impl ActorClass for ActorClassImpl {
         metadata: KjOwn<RequestMetadata>,
         actor: &ffi::ActorHandle,
     ) -> Result<KjOwn<WorkerInterface>> {
-        self.worker
-            .start_request(Some(&self.class_name), None, Some(actor), metadata, false)
+        self.worker.start_request_with_limits(
+            Some(&self.class_name),
+            None,
+            Some(actor),
+            metadata,
+            false,
+            self.limits.as_deref(),
+        )
     }
 
     fn run_on_hibernate<'a>(
@@ -1041,6 +1138,7 @@ impl ActorClass for ActorClassImpl {
             class_name: self.class_name.clone(),
             props: Some(props),
             persistent,
+            limits: self.limits.clone(),
         }))
     }
 }
@@ -1170,18 +1268,31 @@ impl ChannelFactory {
         }
     }
 
-    pub(crate) fn load_isolate(
-        &self,
-        loader_channel: u32,
-        name: KjMaybe<&str>,
-        source: KjOwn<DynamicSource>,
-    ) -> Result<Box<WorkerStub>> {
-        let loader = self
-            .0
+    fn loader_namespace(&self, channel: u32) -> Result<&Rc<WorkerLoaderNamespace>> {
+        self.0
             .worker_loaders
-            .get(loader_channel as usize)
-            .ok_or_else(|| kj::failed!("invalid worker loader channel number"))?;
-        Ok(Box::new(WorkerStub(loader.load(name.into(), source)?)))
+            .get(channel as usize)
+            .ok_or_else(|| kj::failed!("invalid worker loader channel number"))
+    }
+
+    pub(crate) fn get_loader_grant(&self, channel: u32) -> Result<Box<LoaderGrant>> {
+        Ok(Box::new(LoaderGrant::root(Rc::clone(self.loader_namespace(channel)?))))
+    }
+
+    pub(crate) fn create_loader_namespace(&self, channel: u32, name: &str) -> Result<Box<LoaderGrant>> {
+        Ok(Box::new(self.loader_namespace(channel)?.create_namespace(name)?))
+    }
+
+    pub(crate) fn revoke_loader_namespace(&self, channel: u32, name: &str) -> Result<()> {
+        self.loader_namespace(channel)?.revoke_namespace(name)
+    }
+
+    pub(crate) fn revoke_loader_prefix(&self, channel: u32, prefix: &str) -> Result<()> {
+        self.loader_namespace(channel)?.revoke_prefix(prefix)
+    }
+
+    pub(crate) fn require_loader_factory(&self, channel: u32) -> Result<()> {
+        self.loader_namespace(channel)?.require_factory()
     }
 
     pub(crate) fn has_debug_port(&self) -> bool {

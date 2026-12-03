@@ -101,6 +101,7 @@ struct FactoryIo {
   kj::Network& network;
   kj::EntropySource& entropySource;
   kj::Filesystem& fs;
+  kj::LowLevelAsyncIoProvider& lowLevelProvider;
 };
 
 // A worker factory over `config`, an encoded `Config` message the factory owns for its run, on

@@ -9,6 +9,7 @@
 #include <workerd/io/actor-sqlite.h>
 #include <workerd/io/io-context.h>
 #include <workerd/server/actor-id-impl.h>
+#include <workerd/server/host-container.h>
 #include <workerd/server/workerd-api.h>
 
 namespace workerd::server {
@@ -399,6 +400,35 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
     lockOutputWhileCommitting();
   }
 
+  void configureContainerOwner(CompiledWorker::Impl& worker, RequestTracker& requests) {
+    compiledWorker = &worker;
+    tracker = &requests;
+  }
+
+  kj::Own<Worker::Actor::WaitUntilTaskTracker> bindContainer(
+      IoChannelFactory::HostContainerChannel& grant,
+      kj::Rc<IoChannelFactory::SubrequestChannel> outbound,
+      kj::Maybe<rpc::Container::Client>& client);
+
+  IoChannelFactory::HostContainerAttachment attachHostContainer(HostContainerOwner& owner,
+      ResolveHostContainerLease resolve,
+      CaptureHostContainerSnapshot capture,
+      kj::Rc<IoChannelFactory::SubrequestChannel> outbound) override;
+  void requireHostContainerGrant(const IoChannelFactory::HostContainerChannel& grant) override;
+  kj::Promise<void> ensureHostContainerAttached(
+      const IoChannelFactory::HostContainerChannel& grant) override;
+  kj::Promise<void> hostContainerStarted(const IoChannelFactory::HostContainerChannel& grant,
+      kj::Maybe<kj::StringPtr> newLeaseKey) override;
+  void revokeHostContainerCallbacks(
+      kj::Maybe<const IoChannelFactory::HostContainerChannel&> grant = kj::none) override;
+  kj::Maybe<kj::Own<IoChannelFactory::HostContainerEgressRegistrar>>
+  getHostContainerEgressRegistrar() override {
+    KJ_IF_SOME(value, registrar) {
+      return kj::addRef(*value);
+    }
+    return kj::none;
+  }
+
   void active() override {
     hooks->active();
   }
@@ -408,6 +438,13 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
 
  private:
   ::rust::Box<ActorHooks> hooks;
+  CompiledWorker::Impl* compiledWorker = nullptr;
+  RequestTracker* tracker = nullptr;
+  IoChannelFactory::HostContainerChannel* attachingGrant = nullptr;
+  kj::Maybe<kj::Own<Worker::Actor::WaitUntilTaskTracker>> attachingTracker;
+  kj::Rc<HostContainerState> requireHostContainerState(
+      const IoChannelFactory::HostContainerChannel& grant);
+  kj::Maybe<kj::Own<IoChannelFactory::HostContainerEgressRegistrar>> registrar;
 
   // In a cluster a change to the facet tree is acknowledged once it is durable, as a commit is.
   void lockOutputWhileCommitting() {
@@ -539,22 +576,17 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
   };
 }
 
-// The Docker client of the container for the actor `actorKey` (`<uniqueKey>-<actorId>`): the live
-// one, if an earlier incarnation of the actor left it running (a `setInactivityTimeout()` timer
-// holds it), else a new one for the class's `container` options on its worker's `containerEngine`.
-kj::Own<ContainerClient> getContainerClient(WorkerFactory::Impl& factory,
-    kj::StringPtr actorKey,
+kj::Own<ContainerClient> acquireContainerClient(WorkerFactory::Impl& factory,
     config::Worker::ContainerEngine::Reader engine,
-    config::Worker::DurableObjectNamespace::ContainerOptions::Reader options) {
+    kj::StringPtr id,
+    kj::Maybe<kj::String> imageName,
+    ContainerPrivileges privileges,
+    kj::Maybe<kj::Rc<IoChannelFactory::SubrequestChannel>> outbound) {
   KJ_REQUIRE(!factory.containerShutdownStarted,
       "cannot acquire a container client after graceful shutdown has begun");
   KJ_REQUIRE(engine.isLocalDocker(),
       "dockerPath must be defined to enable containers on this Durable Object.");
   auto docker = engine.getLocalDocker();
-  // Unique per namespace and actor across the machine, and per session if there is one.
-  auto session = docker.getSessionId();
-  auto id = session.size() > 0 ? kj::str("workerd-", session, "-", actorKey)
-                               : kj::str("workerd-", actorKey);
   auto& state = *factory.containers.findOrCreate(id, [&]() {
     return decltype(factory.containers)::Entry{
       kj::str(id), kj::heap<WorkerFactory::Impl::Container>()};
@@ -565,10 +597,115 @@ kj::Own<ContainerClient> getContainerClient(WorkerFactory::Impl& factory,
 
   KJ_REQUIRE(docker.hasContainerEgressInterceptorImage(),
       "containerEgressInterceptorImage must be configured for containers.");
+  kj::Maybe<kj::String> sessionId;
+  if (docker.getSessionId().size() > 0) sessionId = kj::str(docker.getSessionId());
+
+  // Docker may still be removing the container for the client before this one, which would race
+  // this client: that removal is cancelled, and this client waits for it to have ended.
+  auto previousCleanup = state.cleanup.addBranch();
+  state.canceler.cancel("a new container client took the container over"_kj);
+  auto client = kj::refcounted<ContainerClient>(factory.byteStreamFactory, factory.timer,
+      factory.network, factory.weakNetwork.addWeak(), kj::mv(outbound),
+      kj::str(docker.getSocketPath()), kj::str(id), kj::mv(imageName),
+      kj::str(docker.getContainerEgressInterceptorImage()), kj::mv(sessionId), factory.tasks,
+      kj::mv(previousCleanup), [&state, &tasks = factory.tasks](kj::Promise<void> cleanup) {
+    // The client's shutdown began: the next incarnation of the actor gets a new client.
+    state.client = kj::none;
+    state.cleanup = state.canceler.wrap(kj::mv(cleanup)).catch_([](kj::Exception&&) {}).fork();
+    tasks.add(state.cleanup.addBranch());
+  }, factory.channelTokenHandler, kj::mv(privileges));
+  state.client = *client;
+  return client;
+}
+
+class HostContainerStartedEvent final: public WorkerInterface::CustomEvent {
+ public:
+  explicit HostContainerStartedEvent(kj::Function<void()> validate): validate(kj::mv(validate)) {}
+
+  kj::Promise<Result> run(kj::Own<IoContext_IncomingRequest> incoming,
+      kj::Maybe<kj::StringPtr>,
+      kj::Maybe<Worker_VersionInfo>,
+      Frankenvalue,
+      kj::TaskSet& tasks,
+      bool) override {
+    incoming->delivered();
+    KJ_DEFER(incoming->drain(tasks, kj::mv(incoming)));
+    validate();
+    auto& context = incoming->getContext();
+    auto& actor = JSG_REQUIRE_NONNULL(
+        context.getActor(), Error, "Native Container attachment is unavailable.");
+    actor.ensureConstructed(context);
+    validate();
+    co_await actor.hostContainerStarted();
+    validate();
+    co_return Result{.outcome = EventOutcome::OK};
+  }
+  kj::Promise<Result> sendRpc(capnp::HttpOverCapnpFactory&,
+      capnp::ByteStreamFactory&,
+      FrankenvalueHandler&,
+      rpc::EventDispatcher::Client) override {
+    JSG_FAIL_REQUIRE(Error, "Native Container attachment is local only.");
+  }
+  kj::Promise<Result> notSupported() override {
+    JSG_FAIL_REQUIRE(Error, "Native Container attachment is unavailable.");
+  }
+  uint16_t getType() override {
+    return 0;
+  }
+  tracing::EventInfo getEventInfo() const override {
+    return tracing::CustomEventInfo();
+  }
+
+ private:
+  kj::Function<void()> validate;
+};
+
+class HostContainerControlEvent final: public WorkerInterface::CustomEvent {
+ public:
+  explicit HostContainerControlEvent(kj::Function<kj::Promise<void>()> operation)
+      : operation(kj::mv(operation)) {}
+  kj::Promise<Result> run(kj::Own<IoContext_IncomingRequest> incoming,
+      kj::Maybe<kj::StringPtr>,
+      kj::Maybe<Worker_VersionInfo>,
+      Frankenvalue,
+      kj::TaskSet& tasks,
+      bool) override {
+    incoming->delivered();
+    KJ_DEFER(incoming->drain(tasks, kj::mv(incoming)));
+    co_await operation();
+    co_return Result{.outcome = EventOutcome::OK};
+  }
+  kj::Promise<Result> sendRpc(capnp::HttpOverCapnpFactory&,
+      capnp::ByteStreamFactory&,
+      FrankenvalueHandler&,
+      rpc::EventDispatcher::Client) override {
+    JSG_FAIL_REQUIRE(Error, "Native Container control is local only.");
+  }
+  kj::Promise<Result> notSupported() override {
+    JSG_FAIL_REQUIRE(Error, "Native Container control is unavailable.");
+  }
+  uint16_t getType() override {
+    return 0;
+  }
+  tracing::EventInfo getEventInfo() const override {
+    return tracing::CustomEventInfo();
+  }
+
+ private:
+  kj::Function<kj::Promise<void>()> operation;
+};
+
+// Ordinary actors retain the upstream namespace/actor ID and optional session prefix.
+kj::Own<ContainerClient> getContainerClient(WorkerFactory::Impl& factory,
+    kj::StringPtr actorKey,
+    config::Worker::ContainerEngine::Reader engine,
+    config::Worker::DurableObjectNamespace::ContainerOptions::Reader options) {
+  kj::StringPtr session;
+  if (engine.isLocalDocker()) session = engine.getLocalDocker().getSessionId();
+  auto id = session.size() > 0 ? kj::str("workerd-", session, "-", actorKey)
+                               : kj::str("workerd-", actorKey);
   kj::Maybe<kj::String> imageName;
   if (options.getImageName().size() > 0) imageName = kj::str(options.getImageName());
-  kj::Maybe<kj::String> sessionId;
-  if (session.size() > 0) sessionId = kj::str(session);
   auto privilegeConf = options.getPrivileges();
   ContainerPrivileges privileges{
     .capabilities = KJ_MAP(c, privilegeConf.getCapabilities()) { return kj::str(c); },
@@ -583,22 +720,459 @@ kj::Own<ContainerClient> getContainerClient(WorkerFactory::Impl& factory,
     .securityOpt = KJ_MAP(o, privilegeConf.getSecurityOpt()) { return kj::str(o); },
   };
 
-  // Docker may still be removing the container for the client before this one, which would race
-  // this client: that removal is cancelled, and this client waits for it to have ended.
-  auto previousCleanup = state.cleanup.addBranch();
-  state.canceler.cancel("a new container client took the container over"_kj);
-  auto client = kj::refcounted<ContainerClient>(factory.byteStreamFactory, factory.timer,
-      factory.network, factory.weakNetwork.addWeak(), kj::str(docker.getSocketPath()), kj::mv(id),
-      kj::mv(imageName), kj::str(docker.getContainerEgressInterceptorImage()), kj::mv(sessionId),
-      factory.tasks, kj::mv(previousCleanup),
-      [&state, &tasks = factory.tasks](kj::Promise<void> cleanup) {
-    // The client's shutdown began: the next incarnation of the actor gets a new client.
-    state.client = kj::none;
-    state.cleanup = state.canceler.wrap(kj::mv(cleanup)).catch_([](kj::Exception&&) {}).fork();
-    tasks.add(state.cleanup.addBranch());
-  }, factory.channelTokenHandler, kj::mv(privileges));
-  state.client = *client;
+  return acquireContainerClient(
+      factory, engine, id, kj::mv(imageName), kj::mv(privileges), kj::none);
+}
+
+}  // namespace
+
+kj::Own<ContainerClient> acquireHostContainerClient(WorkerFactory::Impl& factory,
+    config::Worker::ContainerEngine::Reader engine,
+    const HostContainerLease& lease,
+    ContainerPrivileges privileges,
+    kj::Rc<IoChannelFactory::SubrequestChannel> outbound) {
+  auto client = acquireContainerClient(factory, engine, lease.leaseKey, kj::str(lease.imageRef),
+      kj::mv(privileges), kj::mv(outbound));
+  client->setHostCredentials(kj::str(lease.controlToken), kj::str(lease.callbackToken));
   return client;
+}
+
+kj::Promise<void> runHostContainerControl(
+    const ActorHooks& owner, kj::Function<kj::Promise<void>()> operation) {
+  auto request = owner.start_request(kj::heap<RequestMetadata>());
+  co_await request->customEvent(kj::heap<HostContainerControlEvent>(kj::mv(operation)));
+}
+
+kj::Promise<void> notifyHostContainerStarted(
+    const ActorHooks& tenant, kj::Function<void()> validate) {
+  auto request = tenant.start_request(kj::heap<RequestMetadata>());
+  co_await request->customEvent(kj::heap<HostContainerStartedEvent>(kj::mv(validate)));
+}
+
+void host_container_state_active(const HostContainerState& state) {
+  const_cast<HostContainerState&>(state).active();
+}
+void host_container_state_inactive(const HostContainerState& state) {
+  const_cast<HostContainerState&>(state).inactive();
+}
+void host_container_state_revoke(const HostContainerState& state) {
+  const_cast<HostContainerState&>(state).revoke();
+}
+bool host_container_state_retains_owner(const HostContainerState& state) {
+  return state.retainsOwner();
+}
+
+namespace {
+
+class HostContainerStateImpl final: public HostContainerState {
+ public:
+  HostContainerStateImpl(WorkerFactory::Impl& factory,
+      config::Worker::ContainerEngine::Reader engine,
+      ::rust::Box<ActorHooks> owner,
+      ::rust::Box<ActorHooks> tenant,
+      kj::Own<RequestTracker> tracker,
+      kj::Own<IoChannelFactory::HostContainerChannel> grant,
+      ResolveHostContainerLease resolve,
+      CaptureHostContainerSnapshot capture,
+      kj::Rc<IoChannelFactory::SubrequestChannel> outbound)
+      : factory(factory),
+        engine(engine),
+        owner(kj::mv(owner)),
+        tenant(kj::mv(tenant)),
+        tracker(kj::mv(tracker)),
+        grant(kj::mv(grant)),
+        resolve(kj::mv(resolve)),
+        capture(kj::mv(capture)),
+        outbound(kj::mv(outbound)),
+        inactivity(factory.timer, true, [this] { return stopIdle(); }) {}
+
+  ~HostContainerStateImpl() noexcept(false) override {
+    weak->invalidate();
+  }
+
+  void requireCurrent() const {
+    JSG_REQUIRE(!revoked, Error, "Container execution authority changed.");
+    tenant->require_host_container_tenant(*owner);
+  }
+
+  void requireLease(kj::StringPtr key) const {
+    requireCurrent();
+    JSG_REQUIRE(lease != kj::none && KJ_ASSERT_NONNULL(lease).leaseKey == key, Error,
+        "Container execution authority changed.");
+  }
+
+  void active() override {
+    if (!revoked) inactivity.active();
+  }
+  void inactive() override {
+    if (!revoked) inactivity.inactive();
+  }
+  bool retainsOwner() const override {
+    return !revoked && inactivity.retainsOwner();
+  }
+
+  void revoke() override {
+    if (revoked) return;
+    revoked = true;
+    pendingControl.cancel("Container execution authority changed.");
+    pendingEgress.cancel("Container execution authority changed.");
+    waitUntilActivity.cancel("Container execution authority changed.");
+    inactivity.reset();
+    egress->revoke();
+    clearLease();
+    KJ_IF_SOME(channel, grant) {
+      channel->revoke();
+    }
+    grant = kj::none;
+    outbound = kj::none;
+  }
+
+  bool ownedBy(RequestTracker* ownerTracker) const {
+    return tracker.get() == ownerTracker;
+  }
+
+  bool isGrant(const IoChannelFactory::HostContainerChannel& candidate) const {
+    return grant.map([&](auto& channel) { return channel.get() == &candidate; }).orDefault(false);
+  }
+
+  class HostWaitUntilTracker final: public Worker::Actor::WaitUntilTaskTracker {
+   public:
+    explicit HostWaitUntilTracker(kj::Own<WeakRef<HostContainerStateImpl>> state)
+        : state(kj::mv(state)) {}
+
+    kj::Own<Worker::Actor::WaitUntilTaskHandle> registerTask() override {
+      KJ_IF_SOME(current, state->tryGet()) {
+        if (!current.revoked) {
+          current.requireCurrent();
+          auto held = current.waitUntilActivity
+                          .wrap(kj::Promise<void>(kj::NEVER_DONE).attach(current.activity()))
+                          .eagerlyEvaluate([](kj::Exception&&) {});
+          return kj::heap<Handle>(kj::mv(held));
+        }
+      }
+      return {};
+    }
+
+   private:
+    class Handle final: public Worker::Actor::WaitUntilTaskHandle {
+     public:
+      explicit Handle(kj::Promise<void> held): held(kj::mv(held)) {}
+      ~Handle() noexcept override {}
+
+     private:
+      kj::Promise<void> held;
+    };
+    kj::Own<WeakRef<HostContainerStateImpl>> state;
+  };
+
+  kj::Own<Worker::Actor::WaitUntilTaskTracker> makeWaitUntilTracker() {
+    return kj::heap<HostWaitUntilTracker>(weak->addRef());
+  }
+
+  bool matches(const ActorHooks& candidate, IoChannelFactory::HostContainerChannel& channel) {
+    if (revoked || !isGrant(channel)) return false;
+    requireCurrent();
+    candidate.require_host_container_tenant(*owner);
+    return true;
+  }
+
+  IoChannelFactory::HostContainerAttachment attachment() {
+    if (rpcServer == kj::none) {
+      rpcServer = kj::refcounted<HostContainerRpc>(
+          [weak = weak->addRef()](bool start, bool stop, bool completed, kj::String startup,
+              kj::String key, bool monitor) {
+        auto& self = fromWeak(*weak);
+        return self.admit(start, stop, completed, kj::mv(startup), kj::mv(key), monitor)
+            .attach(kj::addRef(self));
+      },
+          kj::addRef(*mutations),
+          [weak = weak->addRef()](uint16_t method, capnp::AnyPointer::Reader params) {
+        fromWeak(*weak).stage(method, params);
+      },
+          [weak = weak->addRef()](bool admitted, uint16_t method, kj::String hostPort,
+              kj::Rc<IoChannelFactory::SubrequestChannel> channel) -> kj::Promise<void> {
+        auto& self = fromWeak(*weak);
+        auto keep = kj::addRef(self);
+        auto protocol = getProtocol(method);
+        if (admitted) {
+          auto key = kj::str(KJ_ASSERT_NONNULL(self.lease).leaseKey);
+          auto client = KJ_ASSERT_NONNULL(self.client)->addRef();
+          co_await self.pendingEgress.wrap(
+              client->registerHostEgress(protocol, hostPort, kj::mv(channel)));
+          self.requireLease(key);
+        } else {
+          self.egress->registerMapping(protocol, hostPort, kj::mv(channel));
+        }
+      },
+          [weak = weak->addRef()](
+              kj::String key, kj::Maybe<kj::String> name, kj::Maybe<kj::String> directory) {
+        auto& self = fromWeak(*weak);
+        return self.snapshot(kj::mv(key), kj::mv(name), kj::mv(directory)).attach(kj::addRef(self));
+      },
+          [weak = weak->addRef()](
+              int64_t durationMs) { fromWeak(*weak).inactivity.configure(durationMs); });
+      if (!owner->host_container_active()) inactivity.inactive();
+      inactivity.configure(10000);
+    }
+    auto& server = *KJ_ASSERT_NONNULL(rpcServer);
+    capnp::Capability::Client capability(kj::addRef(server));
+    return {capability.castAs<rpc::Container>(), kj::addRef(server)};
+  }
+
+ private:
+  static HostContainerStateImpl& fromWeak(const WeakRef<HostContainerStateImpl>& weak) {
+    auto& state = JSG_REQUIRE_NONNULL(weak.tryGet(), Error, "The Container owner has ended.");
+    state.requireCurrent();
+    return state;
+  }
+
+  static EgressProtocol getProtocol(uint16_t method) {
+    KJ_REQUIRE(method == 8 || method == 9 || method == 13);
+    return method == 8 ? EgressProtocol::HTTP
+        : method == 9  ? EgressProtocol::HTTPS
+                       : EgressProtocol::TCP;
+  }
+
+  void stage(uint16_t method, capnp::AnyPointer::Reader params) {
+    auto registerArgs = [&](auto args) {
+      egress->registerMapping(factory.channelTokenHandler, getProtocol(method), args.getHostPort(),
+          args.getChannelToken());
+    };
+    if (method == 8) {
+      registerArgs(params.getAs<rpc::Container::SetEgressHttpParams>());
+    } else if (method == 9) {
+      registerArgs(params.getAs<rpc::Container::SetEgressHttpsParams>());
+    } else {
+      registerArgs(params.getAs<rpc::Container::SetEgressTcpParams>());
+    }
+  }
+
+  void clearLease() {
+    KJ_IF_SOME(previous, client) {
+      previous->shutdown();
+    }
+    client = kj::none;
+    lease = kj::none;
+  }
+
+  kj::Own<void> activity() {
+    return kj::refcounted<HostContainerActivity>(*tracker, factory.timer);
+  }
+
+  kj::Promise<kj::Maybe<HostContainerRpc::Resolved>> admit(
+      bool start, bool stop, bool completed, kj::String startup, kj::String key, bool monitor) {
+    if (key.size() > 0) requireLease(key);
+    auto hold = activity();
+    kj::Maybe<HostContainerLease> result;
+    co_await control([&]() -> kj::Promise<void> {
+      requireCurrent();
+      result = co_await resolve(start, stop, completed, kj::mv(startup), kj::str(key), monitor);
+    });
+    requireCurrent();
+    if (key.size() > 0) {
+      requireLease(key);
+      KJ_IF_SOME(resolved, result) {
+        JSG_REQUIRE(resolved.leaseKey == key, Error, "Container execution authority changed.");
+      }
+    }
+    if (monitor) hold = {};
+    if (stop && completed) {
+      requireLease(key);
+      inactivity.reset();
+      clearLease();
+    }
+    if (result == kj::none) co_return kj::none;
+    auto& identity = KJ_ASSERT_NONNULL(result);
+    if (lease != kj::none && KJ_ASSERT_NONNULL(lease).leaseKey == identity.leaseKey) {
+      const auto& current = KJ_ASSERT_NONNULL(lease);
+      JSG_REQUIRE(current.imageRef == identity.imageRef &&
+              current.providerContractSha256 == identity.providerContractSha256,
+          Error, "Container execution authority changed.");
+      KJ_ASSERT_NONNULL(client)->setHostCredentials(
+          kj::str(identity.controlToken), kj::str(identity.callbackToken));
+    } else {
+      clearLease();
+      auto next = acquireHostContainerClient(
+          factory, engine, identity, ContainerPrivileges{}, KJ_ASSERT_NONNULL(outbound).addRef());
+      next->setHostEgressState(kj::addRef(*egress));
+      next->setHostActivityFactory(
+          [weak = weak->addRef(), key = kj::str(identity.leaseKey)]() -> kj::Own<void> {
+        auto& state = fromWeak(*weak);
+        state.requireLease(key);
+        return state.activity();
+      });
+      client = kj::mv(next);
+      lease = kj::mv(identity);
+    }
+    if (start && !inactivity.retainsOwner()) inactivity.configure(10000);
+    const auto& current = KJ_ASSERT_NONNULL(lease);
+    co_return HostContainerRpc::Resolved{
+      rpc::Container::Client(KJ_ASSERT_NONNULL(client)->addRef()), kj::str(current.leaseKey),
+      kj::mv(hold), current.inspection.clone()};
+  }
+
+  kj::Promise<HostContainerSnapshot> snapshot(
+      kj::String key, kj::Maybe<kj::String> name, kj::Maybe<kj::String> directory) {
+    requireLease(key);
+    kj::Maybe<HostContainerSnapshot> result;
+    co_await control([&]() -> kj::Promise<void> {
+      requireLease(key);
+      result = co_await capture(kj::str(key), kj::mv(name), kj::mv(directory));
+    });
+    requireLease(key);
+    co_return kj::mv(KJ_ASSERT_NONNULL(result));
+  }
+
+  kj::Promise<void> control(kj::Function<kj::Promise<void>()> operation) {
+    return pendingControl.wrap(runHostContainerControl(*owner, kj::mv(operation)));
+  }
+
+  kj::Promise<void> stopIdle() {
+    requireCurrent();
+    KJ_DEFER(if (!revoked) { owner->host_container_idle_finished(); });
+    auto turn = mutations->take();
+    KJ_DEFER(turn.fulfiller->fulfill());
+    co_await turn.promise;
+    requireCurrent();
+    if (lease == kj::none) co_return;
+    auto key = kj::str(KJ_ASSERT_NONNULL(lease).leaseKey);
+    auto hold = activity();
+    co_await control([&]() -> kj::Promise<void> {
+      requireLease(key);
+      co_await resolve(false, true, false, kj::str(""), kj::str(key), false);
+      requireLease(key);
+      co_await resolve(false, true, true, kj::str(""), kj::str(key), false);
+      requireLease(key);
+    });
+    requireLease(key);
+    clearLease();
+  }
+
+  WorkerFactory::Impl& factory;
+  config::Worker::ContainerEngine::Reader engine;
+  ::rust::Box<ActorHooks> owner;
+  ::rust::Box<ActorHooks> tenant;
+  kj::Own<RequestTracker> tracker;
+  kj::Maybe<kj::Own<IoChannelFactory::HostContainerChannel>> grant;
+  ResolveHostContainerLease resolve;
+  CaptureHostContainerSnapshot capture;
+  kj::Maybe<kj::Rc<IoChannelFactory::SubrequestChannel>> outbound;
+  kj::Own<WeakRef<HostContainerStateImpl>> weak =
+      kj::refcounted<WeakRef<HostContainerStateImpl>>(kj::Badge<HostContainerStateImpl>(), *this);
+  kj::Own<ContainerClient::EgressState> egress = kj::refcounted<ContainerClient::EgressState>();
+  kj::Own<HostContainerRpc::MutationQueue> mutations =
+      kj::refcounted<HostContainerRpc::MutationQueue>();
+  kj::Maybe<kj::Own<HostContainerRpc>> rpcServer;
+  kj::Maybe<HostContainerLease> lease;
+  kj::Maybe<kj::Own<ContainerClient>> client;
+  bool revoked = false;
+  kj::Canceler pendingControl;
+  kj::Canceler pendingEgress;
+  kj::Canceler waitUntilActivity;
+  HostContainerInactivity inactivity;
+};
+
+kj::Own<Worker::Actor::WaitUntilTaskTracker> ActorHooksImpl::bindContainer(
+    IoChannelFactory::HostContainerChannel& grant,
+    kj::Rc<IoChannelFactory::SubrequestChannel> outbound,
+    kj::Maybe<rpc::Container::Client>& client) {
+  attachingGrant = &grant;
+  KJ_DEFER({
+    attachingGrant = nullptr;
+    attachingTracker = kj::none;
+  });
+  auto attachment = grant.attach(*this, kj::mv(outbound));
+  client = kj::mv(attachment.client);
+  registrar = kj::mv(attachment.egress);
+  return kj::mv(KJ_ASSERT_NONNULL(attachingTracker));
+}
+
+IoChannelFactory::HostContainerAttachment ActorHooksImpl::attachHostContainer(
+    HostContainerOwner& owner,
+    ResolveHostContainerLease resolve,
+    CaptureHostContainerSnapshot capture,
+    kj::Rc<IoChannelFactory::SubrequestChannel> outbound) {
+  auto& root = JSG_REQUIRE_NONNULL(kj::dynamicDowncastIfAvailable<ActorHooksImpl>(owner), Error,
+      "Native Container attachment is unavailable.");
+  hooks->require_host_container_tenant(*root.hooks);
+  KJ_REQUIRE(root.compiledWorker != nullptr && root.tracker != nullptr);
+  auto& compiled = *root.compiledWorker;
+  auto& factory = compiled.factory.getImpl();
+  JSG_REQUIRE(!compiled.isDynamic, Error, "Native Container attachment is unavailable.");
+  KJ_REQUIRE(attachingGrant != nullptr);
+  auto& grant = *attachingGrant;
+  KJ_IF_SOME(previous, root.hooks->host_container_state()) {
+    auto& state = kj::downcast<HostContainerStateImpl>(*previous);
+    if (state.ownedBy(root.tracker) && state.matches(*hooks, grant)) {
+      attachingTracker = state.makeWaitUntilTracker();
+      return state.attachment();
+    }
+  }
+  for (auto service: factory.config.getServices()) {
+    if (service.getName() != compiled.name || !service.isWorker()) continue;
+    auto engine = service.getWorker().getContainerEngine();
+    KJ_REQUIRE(engine.isLocalDocker(),
+        "dockerPath must be defined to enable containers on this Durable Object.");
+    auto state =
+        kj::rc<HostContainerStateImpl>(factory, engine, root.hooks->clone_host_container_hooks(),
+            hooks->clone_host_container_hooks(), root.tracker->addRef(), kj::addRef(grant),
+            kj::mv(resolve), kj::mv(capture), kj::mv(outbound));
+    root.hooks->set_host_container_state(state.addRef());
+    attachingTracker = state->makeWaitUntilTracker();
+    return state->attachment();
+  }
+  JSG_FAIL_REQUIRE(Error, "Native Container attachment is unavailable.");
+}
+
+kj::Rc<HostContainerState> ActorHooksImpl::requireHostContainerState(
+    const IoChannelFactory::HostContainerChannel& grant) {
+  auto state = JSG_REQUIRE_NONNULL(
+      hooks->host_container_state(), Error, "Native Container attachment is unavailable.");
+  auto& current = kj::downcast<HostContainerStateImpl>(*state);
+  JSG_REQUIRE(current.ownedBy(tracker) && current.isGrant(grant), Error,
+      "Container execution authority changed.");
+  current.requireCurrent();
+  return state;
+}
+
+void ActorHooksImpl::requireHostContainerGrant(
+    const IoChannelFactory::HostContainerChannel& grant) {
+  requireHostContainerState(grant);
+}
+
+kj::Promise<void> ActorHooksImpl::ensureHostContainerAttached(
+    const IoChannelFactory::HostContainerChannel& grant) {
+  co_await result_task_run(hooks->prepare_host_container_tenant());
+  requireHostContainerGrant(grant);
+}
+
+kj::Promise<void> ActorHooksImpl::hostContainerStarted(
+    const IoChannelFactory::HostContainerChannel& grant, kj::Maybe<kj::StringPtr> newLeaseKey) {
+  auto state = requireHostContainerState(grant);
+  auto tenant = hooks->host_container_tenant();
+  auto expected = newLeaseKey.map([](kj::StringPtr key) { return kj::str(key); });
+  auto validate = [state = kj::mv(state), expected = kj::mv(expected)] {
+    const auto& current = kj::downcast<const HostContainerStateImpl>(*state);
+    KJ_IF_SOME(key, expected) {
+      current.requireLease(key);
+    } else {
+      current.requireCurrent();
+    }
+  };
+  validate();
+  if (newLeaseKey != kj::none) tenant->reset_host_container_tenant(*hooks);
+  co_await notifyHostContainerStarted(*tenant, kj::mv(validate));
+}
+
+void ActorHooksImpl::revokeHostContainerCallbacks(
+    kj::Maybe<const IoChannelFactory::HostContainerChannel&> grant) {
+  KJ_IF_SOME(state, hooks->host_container_state()) {
+    auto& current = kj::downcast<HostContainerStateImpl>(*state);
+    if (current.ownedBy(tracker) &&
+        grant.map([&](auto& value) { return current.isGrant(value); }).orDefault(true)) {
+      current.revoke();
+    }
+  }
 }
 
 }  // namespace
@@ -678,6 +1252,19 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
 
   auto actorHooks = kj::refcounted<ActorHooksImpl>(kj::mv(hooks));
   auto requestTracker = kj::refcounted<RequestTracker>(*actorHooks);
+  actorHooks->configureContainerOwner(impl, *requestTracker);
+  kj::Maybe<kj::Own<Worker::Actor::WaitUntilTaskTracker>> waitUntilTracker;
+  KJ_IF_SOME(source, impl.dynamicSource) {
+    KJ_IF_SOME(grant, source.hostContainer) {
+      if (kj::str(className) == grant->getClassName()) {
+        JSG_REQUIRE(
+            containerClient == kj::none, Error, "Container attachment is already configured.");
+        images = grant->getImages();
+        waitUntilTracker =
+            actorHooks->bindContainer(*grant, impl.subrequestChannels[0].addRef(), containerClient);
+      }
+    }
+  }
   auto classNameStr = kj::str(className);
   // The hibernation event type id is defined outside workerd; WebSocket hibernation needs one.
   static constexpr uint16_t hibernationEventTypeId = 8;
@@ -685,7 +1272,7 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
       true, kj::mv(makeActorCache), classNameStr.asPtr(), kj::mv(propsValue), kj::mv(makeStorage),
       kj::addRef(*actorHooks), impl.timerChannel, kj::refcounted<ActorObserver>(),
       kj::mv(hibernationManager), hibernationEventTypeId, kj::mv(containerClient), kj::mv(images),
-      *actorHooks);
+      *actorHooks, kj::none, kj::none, kj::mv(waitUntilTracker));
   return kj::heap<ActorHandle>(kj::mv(actorHooks), kj::mv(requestTracker), kj::mv(actor));
 }
 
@@ -698,10 +1285,18 @@ kj::Promise<void> actor_broken(kj::Own<ActorBroken> broken) {
 }
 
 void actor_abort(const ActorHandle& actor, kj::Exception reason) {
+  auto loopback = actor.getActor().getLoopback();
+  KJ_IF_SOME(hooks, kj::dynamicDowncastIfAvailable<ActorHooksImpl>(*loopback)) {
+    hooks.revokeHostContainerCallbacks();
+  }
   actor.getActor().abort(reason);
 }
 
 void actor_stop(const ActorHandle& actor) {
+  auto loopback = actor.getActor().getLoopback();
+  KJ_IF_SOME(hooks, kj::dynamicDowncastIfAvailable<ActorHooksImpl>(*loopback)) {
+    hooks.revokeHostContainerCallbacks();
+  }
   actor.getActor().shutdown(0, kj::none);
 }
 
@@ -759,6 +1354,7 @@ kj::Promise<FacetStartInfo> facet_start_resolve(kj::Own<FacetStart> start) {
     .id = kj::heap<ActorIdHandle>(kj::mv(info.id)),
     .actor_class = KJ_REQUIRE_NONNULL(ActorClassChannelHandle::tryUnwrap(*info.actorClass),
         "a facet's class must be one the server made"),
+    .logical_depth = info.logicalDepth,
   };
 }
 

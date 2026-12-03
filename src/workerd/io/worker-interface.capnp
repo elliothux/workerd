@@ -605,6 +605,26 @@ enum SerializationTag {
   # amounts, and, with enhanced error serialization, their other own properties. Keep in sync with
   # jsg::SERIALIZATION_TAG_DOM_EXCEPTION_V3 and jsg::SERIALIZATION_TAG_QUOTA_EXCEEDED_ERROR in
   # /src/workerd/jsg/ser.h, which describes the format.
+
+  workerLoader @26;
+  # Process-local loader capability. Only supported in a dynamic env Frankenvalue; it cannot
+  # be sent over RPC or persisted as a channel token.
+
+  hostFacets @27;
+  # Host-only facet manager grant. One dynamic env transfer, with no RPC/storage representation.
+
+  hostExtensionPort @28;
+  # Process-local native extension session. Only supported in a dynamic env Frankenvalue; it
+  # cannot be sent over RPC or persisted as a channel token.
+
+  workerQueue @29;
+  # A native Queue producer backed by a subrequest channel. Only deserialized from a
+  # Frankenvalue capability; it cannot be serialized out of an isolate.
+
+  openComputeServiceFetcher @30;
+  openComputeDurableObjectStub @31;
+  # A native Fetcher retaining the fixed INTERNAL Service host policy. Serializes its private
+  # inner service stub, then rebuilds the same policy in the receiving isolate.
 }
 
 enum StreamEncoding {

@@ -69,7 +69,10 @@ function patchWaitUntil(ctx: {
   try {
     tag = Object.prototype.toString.call(ctx);
   } catch (_e) {}
-  if (tag !== '[object ExecutionContext]') {
+  if (
+    tag !== '[object ExecutionContext]' &&
+    tag !== '[object DurableObjectState]'
+  ) {
     return;
   }
   if (waitUntilPatched.has(ctx)) {
@@ -484,6 +487,13 @@ function makeEntrypointProxyHandler(
           throw new TypeError(`Method ${prop} does not exist`);
         }
 
+        // WorkerEntrypoint.queue receives the batch; env and ctx belong to the instance.
+        // The SDK's variadic queue decorator forwards extra arguments to the user's
+        // single-argument method, so relaxed calling cannot trim them for us.
+        if (className === 'WorkerEntrypoint' && prop === 'queue') {
+          args = args.slice(0, 1);
+        }
+
         if ((isKnownHandler || isKnownDoHandler) && !isFetch) {
           return await doPyCallHelper(
             true,
@@ -503,7 +513,10 @@ function makeEntrypointProxyHandler(
 
         const introspectionMod = await getIntrospectionMod();
 
-        const isRelaxed = isFetch || prop === 'test';
+        const isRelaxed =
+          isFetch ||
+          prop === 'test' ||
+          (className === 'WorkerEntrypoint' && prop === 'scheduled');
         return await doPyCall(introspectionMod.wrapper_func, [
           isRelaxed,
           pyInstance,

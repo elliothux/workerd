@@ -9,6 +9,7 @@ on:
 
 jobs:
   update-compatibility-date:
+    if: ${{ github.repository == 'cloudflare/workerd' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

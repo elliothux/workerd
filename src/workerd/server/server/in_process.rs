@@ -56,6 +56,9 @@ use crate::run::RunOptions;
 use crate::services::make_external_service;
 
 pub struct InProcessServer {
+    /// A completed test's graph, dropped before the factory so its tasks can still use the
+    /// factory's header table until close.
+    tested: RefCell<Option<Rc<Server>>>,
     factory: Rc<Factory>,
     reports: mpsc::UnboundedSender<ffi::ConfigReport>,
     reported: RefCell<mpsc::UnboundedReceiver<ffi::ConfigReport>>,
@@ -80,6 +83,7 @@ pub fn new_in_process_server(factory: KjOwn<ffi::WorkerFactory>) -> Box<InProces
     factory.loopback().enable();
     let (reports, reported) = mpsc::unbounded_channel();
     Box::new(InProcessServer {
+        tested: RefCell::default(),
         factory,
         reports,
         reported: RefCell::new(reported),
@@ -100,6 +104,7 @@ pub fn new_in_process_server(factory: KjOwn<ffi::WorkerFactory>) -> Box<InProces
 pub async fn close_in_process_server(server: Box<InProcessServer>) -> Result<()> {
     server.revoke("The server was closed.");
     let InProcessServer {
+        tested,
         factory,
         drain,
         serving,
@@ -112,6 +117,8 @@ pub async fn close_in_process_server(server: Box<InProcessServer>) -> Result<()>
         }
         None => Ok(()),
     };
+    // Dropping the graph cancels outstanding worker tasks before settling the factory.
+    drop(tested.into_inner());
     let shutdown = crate::entry::shutdown(factory).await;
     outcome?;
     shutdown
@@ -361,17 +368,24 @@ impl InProcessServer {
         self.revoker.revoke(reason);
     }
 
-    /// `workerd test`.
+    /// `workerd test`. Keep the graph until the next test call or close, even when a handler fails.
     pub async fn test(&self, service_pattern: &str, entrypoint_pattern: &str) -> Result<bool> {
-        let passed = crate::run::test(
+        // Unlink the previous graph before the next one registers with the shared factory.
+        let previous = self.tested.borrow_mut().take();
+        drop(previous);
+        let Some((passed, server)) = crate::run::test_with_owner(
             Rc::clone(&self.factory),
             RunOptions::default(),
             self.reporter(),
             service_pattern,
             entrypoint_pattern,
         )
-        .await?;
-        Ok(passed == Some(true))
+        .await?
+        else {
+            return Ok(false);
+        };
+        *self.tested.borrow_mut() = Some(server);
+        Ok(passed)
     }
 
     /// `workerd bench`, with `params` (an encoded `BenchParams` message).

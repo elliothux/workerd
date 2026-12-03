@@ -539,10 +539,14 @@ fn experimental_bindings_are_refused_without_the_flag() {
             WorkerLoaderDesignator {
                 name: "loader-id".to_owned(),
                 id: Some("loader-id".to_owned()),
+                factory: false,
+                inherit_tails: false,
             },
             WorkerLoaderDesignator {
                 name: "ANON_LOADER".to_owned(),
                 id: None,
+                factory: false,
+                inherit_tails: false,
             },
         ]
     );

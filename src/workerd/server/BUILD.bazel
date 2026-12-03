@@ -4,6 +4,7 @@ load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("//:build/kj_test.bzl", "kj_test")
 load("//:build/linking.bzl", "CC_LIBRARY_LINKSTATIC")
 load("//:build/wd_capnp_library.bzl", "wd_capnp_library")
+load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
 load("//:build/wd_cc_embed.bzl", "wd_cc_embed")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 load("//:build/wd_rust_binary.bzl", "wd_rust_binary")
@@ -134,6 +135,36 @@ wd_rust_crate(
         ],
         "//conditions:default": ["@crates_vendor//libc"],
     }),
+)
+
+wd_cc_binary(
+    name = "host-extension-test-provider",
+    testonly = True,
+    srcs = ["host-extension-test-provider.c++"],
+    target_compatible_with = select({
+        "@platforms//os:windows": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//src/workerd/io:host-extension_capnp",
+        "//src/workerd/util:setup-async-io",
+        "@capnp-cpp//src/capnp:capnp-rpc",
+        "@capnp-cpp//src/kj:kj-async-io",
+    ],
+)
+
+kj_test(
+    src = "host-extension-test-provider-test.c++",
+    data = [":host-extension-test-provider"],
+    target_compatible_with = select({
+        "@platforms//os:windows": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//src/workerd/io:host-extension_capnp",
+        "@capnp-cpp//src/capnp:capnp-rpc",
+        "@capnp-cpp//src/kj:kj-async-io",
+    ],
 )
 
 # Compiles a config written as a Cap'n Proto schema file (capnp::SchemaParser over :schema-file)
@@ -349,7 +380,10 @@ wd_cc_library(
 wd_cc_library(
     name = "container-client",
     srcs = ["container-client.c++"],
-    hdrs = ["container-client.h"],
+    hdrs = [
+        "container-auth.h",
+        "container-client.h",
+    ],
     implementation_deps = [
         "//src/workerd/util:stream-utils",
     ],
@@ -369,6 +403,7 @@ wd_cc_library(
         "@capnp-cpp//src/kj",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj/compat:kj-http",
+        "@ssl",
     ],
 )
 
@@ -424,6 +459,62 @@ wd_cc_library(
     ],
 )
 
+wd_cc_library(
+    name = "thread-cpu-clock",
+    srcs = [
+        "thread-cpu-clock.c++",
+    ],
+    hdrs = [
+        "thread-cpu-clock.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@capnp-cpp//src/kj",
+    ],
+)
+
+wd_cc_library(
+    name = "standalone-resource-limits",
+    srcs = [
+        "standalone-resource-limits.c++",
+    ],
+    hdrs = [
+        "standalone-resource-limits.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":thread-cpu-clock",
+        "//src/workerd/io",
+        "//src/workerd/io:outcome_capnp",
+        "//src/workerd/jsg",
+        "//src/workerd/util:exception",
+        "@capnp-cpp//src/kj",
+        "@capnp-cpp//src/kj:kj-async-core",
+        "@capnp-cpp//src/kj:kj-async-io",
+    ],
+)
+
+wd_cc_library(
+    name = "standalone-isolate-limits",
+    srcs = [
+        "standalone-isolate-limits.c++",
+    ],
+    hdrs = [
+        "standalone-isolate-limits.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":standalone-resource-limits",
+        ":thread-cpu-clock",
+        "//src/workerd/io",
+        "//src/workerd/jsg",
+        "//src/workerd/util:exception",
+        "@capnp-cpp//src/kj",
+        "@capnp-cpp//src/kj:kj-async-core",
+        "@capnp-cpp//src/kj:kj-async-io",
+    ],
+)
+
 wd_capnp_library(
     src = "workerd.capnp",
     # Limit visibility to avoid accidental usage – there should be no need to use this outside of
@@ -449,9 +540,33 @@ kj_test(
         "//src/rust/cxx/kj-rs-io:kj-rs-io-lib",
         "//src/workerd/server/factory:worker-factory",
         "//src/workerd/server/server:workerd-server",
+        "//src/workerd/util:strong-bool",
         "//src/workerd/util:test-util",
         "@capnp-cpp//src/kj/compat:kj-brotli",
         "@capnp-cpp//src/kj/compat:kj-gzip",
+    ],
+)
+
+wd_cc_library(
+    name = "host-container",
+    hdrs = ["host-container.h"],
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:container_capnp",
+        "//src/workerd/io:io-helpers",
+        "@capnp-cpp//src/capnp/compat:json",
+        "@capnp-cpp//src/kj:kj-async-core",
+    ],
+    visibility = ["//src/workerd/server/factory:__pkg__"],
+)
+
+kj_test(
+    src = "host-container-test.c++",
+    deps = [
+        ":container-client",
+        ":host-container",
+        "//src/workerd/util:completion-membrane",
+        "@capnp-cpp//src/kj:kj-async-io",
     ],
 )
 
@@ -524,5 +639,35 @@ kj_test(
         "@capnp-cpp//src/capnp/compat:json",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj:kj-async-io",
+    ],
+)
+
+kj_test(
+    src = "thread-cpu-clock-test.c++",
+    deps = [
+        ":thread-cpu-clock",
+        "@capnp-cpp//src/kj",
+    ],
+)
+
+kj_test(
+    src = "standalone-resource-limits-test.c++",
+    deps = [
+        ":standalone-resource-limits",
+        "//src/workerd/jsg",
+        "//src/workerd/util:exception",
+        "@capnp-cpp//src/kj",
+        "@capnp-cpp//src/kj:kj-async-core",
+    ],
+)
+
+kj_test(
+    src = "standalone-isolate-limits-test.c++",
+    deps = [
+        ":standalone-isolate-limits",
+        "//src/workerd/jsg",
+        "//src/workerd/util:exception",
+        "@capnp-cpp//src/kj",
+        "@capnp-cpp//src/kj:kj-async-core",
     ],
 )

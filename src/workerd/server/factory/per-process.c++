@@ -153,7 +153,7 @@ kj::Own<WorkerFactory> newWorkerFactory(const ProcessState& process,
     options->asyncTraceWriter = writer;
   }
   auto factory = kj::heap<WorkerFactory>(process.getV8System(), io.timer, io.monotonicClock,
-      io.network, io.entropySource, io.fs, kj::mv(options), kj::mv(config));
+      io.network, io.entropySource, io.fs, kj::mv(options), kj::mv(config), &io.lowLevelProvider);
   return factory.attach(process.addRef());
 }
 

@@ -86,7 +86,11 @@ class EntrypointsModule final: public jsg::Object {
   // Stateless module object, safe to recreate for a worker started from a snapshot.
   static constexpr bool jsgSnapshotStateless = true;
 
-  void waitUntil(kj::Promise<void> promise);
+  void waitUntil(jsg::Lock& js, jsg::Promise<void> promise);
+
+  // Config-owned wrappers observe native waitUntil tasks in their existing event scope.
+  jsg::JsRef<jsg::JsValue> withWaitUntilObserver(
+      jsg::Lock& js, jsg::Value observer, jsg::Function<jsg::JsRef<jsg::JsValue>()> fn);
 
   // Returns the current request's CacheContext (ctx.cache), or kj::none if there is no active
   // IoContext or cache is not available. Used by the cloudflare:workers TypeScript wrapper to
@@ -121,6 +125,7 @@ class EntrypointsModule final: public jsg::Object {
     JSG_NESTED_TYPE_NAMED(Fetcher, ServiceStub);
 
     JSG_METHOD(waitUntil);
+    JSG_METHOD(withWaitUntilObserver);
     JSG_METHOD(getCtxCache);
     JSG_METHOD(mapVirtualHost);
     JSG_LAZY_INSTANCE_PROPERTY(restore, getRestoreSymbol);

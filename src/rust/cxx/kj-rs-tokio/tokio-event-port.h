@@ -173,7 +173,10 @@ class TokioEventPort final: public kj::EventPort, private kj::TimerImpl::SleepHo
 struct TokioAsyncIoContext {
   TokioAsyncIoContext()
       : port(kj::heap<TokioEventPort>()),
-        waitScope(kj::heap<kj::WaitScope>(port->getLoop())) {}
+        waitScope(kj::heap<kj::WaitScope>(port->getLoop())) {
+    // Streaming continuations must not defer polling new socket and timer readiness.
+    waitScope->setBusyPollInterval(64);
+  }
   ~TokioAsyncIoContext() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(TokioAsyncIoContext);
 

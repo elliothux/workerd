@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   version:
+    if: ${{ github.repository == 'cloudflare/workerd' }}
     outputs:
       date: ${{ steps.echo.outputs.date }}
       version: ${{ steps.echo.outputs.version }}
@@ -70,6 +71,7 @@ jobs:
           tag: v${{ needs.version.outputs.version }}
 
   build:
+    if: ${{ github.repository == 'cloudflare/workerd' }}
     strategy:
       matrix:
         include:

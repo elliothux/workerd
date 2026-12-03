@@ -403,6 +403,7 @@ impl ActorNamespace {
             .filter(|(_, container)| {
                 now.saturating_sub(container.last_access.get()) > CONTAINER_EXPIRATION
                     && !container.has_clients()
+                    && !container.host_container_retains_owner()
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -656,14 +657,29 @@ impl ActorNamespace {
         }
     }
 
-    /// Stops the namespace's actors ahead of shutdown so that none can race its containers'
-    /// Docker cleanup. Nothing for a class without `container` options.
-    /// Those left at `until` are left as they are (`stop_all`).
+    /// Stops actors with static containers or a live host attachment ahead of Docker cleanup.
     pub async fn begin_container_cleanup(&self, until: Option<Instant>) {
+        let reason = kj::disconnected!("Server shutting down.");
         if self.container().is_some() {
-            let reason = kj::disconnected!("Server shutting down.");
             self.stop_all(until, |_, container| container.abort(Some(reason.clone())))
                 .await;
+            return;
+        }
+        let owners: Vec<_> = self
+            .actors
+            .borrow()
+            .values()
+            .filter(|owner| owner.host_container_state().is_some())
+            .cloned()
+            .collect();
+        for batch in owners.chunks(STOPS_AT_ONCE) {
+            if until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+            for owner in batch {
+                owner.abort(Some(reason.clone()));
+            }
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -1080,6 +1096,7 @@ enum ClassState {
     Ready {
         class: Rc<dyn ActorClass>,
         id: KjOwn<ActorIdHandle>,
+        logical_depth: Option<u32>,
     },
     /// Resolving. Every waiter awaits a clone; the future itself stores `Ready` into the
     /// container when it completes.
@@ -1115,6 +1132,7 @@ pub struct ActorContainer {
     facet_id: Cell<Option<u32>>,
     /// Whether a request holds the actor, per the actor's `ActorHooks`.
     active: Cell<bool>,
+    host_container_state: RefCell<Option<KjRc<ffi::HostContainerState>>>,
     /// Test evictions waiting for the actor to become inactive.
     idle: Notify,
     on_broken_task: RefCell<Option<TaskHandle>>,
@@ -1145,7 +1163,11 @@ impl ActorContainer {
                 None,
                 key,
                 Rc::new(Cell::new(ns.factory.now())),
-                ClassState::Ready { class, id },
+                ClassState::Ready {
+                    class,
+                    id,
+                    logical_depth: None,
+                },
             )
         })
     }
@@ -1191,6 +1213,7 @@ impl ActorContainer {
             facets: RefCell::new(LinkedHashMap::new()),
             facet_id: Cell::new(None),
             active: Cell::new(false),
+            host_container_state: RefCell::new(None),
             idle: Notify::new(),
             on_broken_task: RefCell::new(None),
             shutdown_task: RefCell::new(None),
@@ -1513,7 +1536,7 @@ impl Client {
         ns.require_lease()?;
         let inner = {
             let state = self.class_and_id.borrow();
-            let ClassState::Ready { class, id } = &*state else {
+            let ClassState::Ready { class, id, .. } = &*state else {
                 return Err(kj::failed!("the facet's class is not resolved yet"));
             };
             if self.is_root() {
@@ -1540,11 +1563,17 @@ impl ActorContainer {
     fn active(&self) {
         self.active.set(true);
         self.cancel_shutdown();
+        if let Some(state) = self.host_container_state() {
+            ffi::host_container_state_active(&state);
+        }
     }
 
     /// The actor's last request ended: arms the idle shutdown.
     fn inactive(&self) {
         self.active.set(false);
+        if let Some(state) = self.host_container_state() {
+            ffi::host_container_state_inactive(&state);
+        }
         self.update_access_time();
         self.idle.notify_waiters();
         let Some(ns) = self.namespace.upgrade() else {
@@ -1570,6 +1599,10 @@ impl ActorContainer {
     /// and shuts it down. The container keeps its storage, facets and hibernation manager, so
     /// the next request rebuilds the actor as it was.
     async fn shutdown_after_idle(&self) {
+        if self.host_container_retains_owner() {
+            return;
+        }
+
         match self
             .try_evict("broken.dropped; Actor freed due to inactivity", true)
             .await
@@ -1593,6 +1626,7 @@ impl ActorContainer {
     /// the container leaves its map, dropping the hibernation manager (which disconnects the
     /// hibernated WebSockets).
     fn broken(self: &Rc<Self>, reason: &crate::Error) {
+        self.revoke_host_container_state();
         *self.broken_reason.borrow_mut() = Some(reason.clone());
         let facets = std::mem::take(&mut *self.facets.borrow_mut());
         for facet in facets.values() {
@@ -1609,7 +1643,17 @@ impl ActorContainer {
         let manager = self.manager.borrow_mut().take();
         match self.parent.as_ref().and_then(Weak::upgrade) {
             Some(parent) => {
-                parent.facets.borrow_mut().remove(&self.key);
+                let current = parent
+                    .facets
+                    .borrow()
+                    .get(&self.key)
+                    .is_some_and(|facet| Rc::ptr_eq(facet, self));
+                if current {
+                    parent.facets.borrow_mut().remove(&self.key);
+                    if self.key == "tenant" {
+                        parent.invalidate_host_container_state();
+                    }
+                }
             }
             None => {
                 if let Some(ns) = self.namespace.upgrade() {
@@ -1656,6 +1700,7 @@ impl ActorContainer {
         if self.broken_reason.borrow().is_some() {
             return None;
         }
+        self.revoke_host_container_state();
         let actor = self.actor.borrow_mut().take();
         if let Some(actor) = &actor {
             // Only an error cancels a committed hook, which must stop before ownership is released.
@@ -1895,6 +1940,9 @@ impl ActorContainer {
                 Some(_) => return Ok(false),
                 None => return Ok(true),
             }
+            if self.host_container_retains_owner() {
+                return Ok(false);
+            }
             if !ffi::actor_shutdown(actor, reason, lock.into())? {
                 return Ok(false);
             }
@@ -1902,6 +1950,14 @@ impl ActorContainer {
         self.cancel_on_broken();
         self.cancel_shutdown();
         *self.actor.borrow_mut() = None;
+        if self.host_container_state().is_some() {
+            self.revoke_host_container_state();
+            self.abort_facet(
+                "tenant",
+                kj::disconnected!("Container owner became inactive."),
+            );
+        }
+
         if !hibernate {
             *self.manager.borrow_mut() = None;
         }
@@ -2051,16 +2107,25 @@ async fn resolve_facet_start(
     container: Weak<ActorContainer>,
     start: KjOwn<FacetStart>,
 ) -> Result<()> {
-    let ffi::FacetStartInfo { id, actor_class } = ffi::facet_start_resolve(start).await?;
+    let ffi::FacetStartInfo {
+        id,
+        actor_class,
+        logical_depth,
+    } = ffi::facet_start_resolve(start).await?;
     if let Some(container) = container.upgrade() {
         let class = actor_class.0;
-        *container.class_and_id.borrow_mut() = ClassState::Ready { class, id };
+        *container.class_and_id.borrow_mut() = ClassState::Ready {
+            class,
+            id,
+            logical_depth: logical_depth.into(),
+        };
     }
     Ok(())
 }
 
 impl Drop for ActorContainer {
     fn drop(&mut self) {
+        self.revoke_host_container_state();
         for facet in self.facets.get_mut().values() {
             facet.abort(None);
         }
@@ -2114,6 +2179,9 @@ impl ActorContainer {
     fn abort_facet(&self, name: &str, reason: crate::Error) {
         let facet = self.facets.borrow_mut().remove(name);
         if let Some(facet) = facet {
+            if name == "tenant" {
+                self.invalidate_host_container_state();
+            }
             facet.abort(Some(reason));
         }
     }
@@ -2156,6 +2224,13 @@ impl ActorContainer {
 
 impl ActorContainer {
     fn depth(&self) -> u32 {
+        if let ClassState::Ready {
+            logical_depth: Some(depth),
+            ..
+        } = &*self.class_and_id.borrow()
+        {
+            return *depth;
+        }
         match self.parent.as_ref().and_then(Weak::upgrade) {
             Some(parent) => 1 + parent.depth(),
             None => 0,
@@ -2249,6 +2324,49 @@ fn layout_error(e: &crate::Error) -> cluster::Error {
     cluster::Error::Replica(e.description().to_owned())
 }
 
+impl ActorContainer {
+    fn host_container_state(&self) -> Option<KjRc<ffi::HostContainerState>> {
+        self.host_container_state.borrow().clone()
+    }
+
+    fn host_container_retains_owner(&self) -> bool {
+        if self.is_root() {
+            return self
+                .host_container_state()
+                .is_some_and(|state| ffi::host_container_state_retains_owner(&state));
+        }
+        // The attached tenant shares the root's inactivity policy without counting as a request.
+        if self.key != "tenant" {
+            return false;
+        }
+        self.parent
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|owner| {
+                owner.is_root()
+                    && owner
+                        .facets
+                        .borrow()
+                        .get("tenant")
+                        .is_some_and(|tenant| std::ptr::eq(Rc::as_ptr(tenant), self))
+                    && owner.host_container_retains_owner()
+            })
+    }
+
+    fn invalidate_host_container_state(&self) {
+        if let Some(state) = self.host_container_state() {
+            ffi::host_container_state_revoke(&state);
+        }
+    }
+
+    fn revoke_host_container_state(&self) {
+        let state = self.host_container_state.borrow_mut().take();
+        if let Some(state) = state {
+            ffi::host_container_state_revoke(&state);
+        }
+    }
+}
+
 impl ActorHooks {
     pub(crate) fn committer(&self) -> Result<Box<Committer>> {
         // Only a clustered actor's storage asks; see `ActorStorageSpec::replicated`.
@@ -2271,6 +2389,114 @@ impl ActorHooks {
         self.0
             .upgrade()
             .ok_or_else(|| kj::disconnected!("the actor is gone"))
+    }
+
+    pub(crate) fn clone_host_container_hooks(&self) -> Box<ActorHooks> {
+        Box::new(ActorHooks(Weak::clone(&self.0)))
+    }
+
+    pub(crate) fn host_container_state(&self) -> KjMaybe<KjRc<ffi::HostContainerState>> {
+        self.0
+            .upgrade()
+            .and_then(|owner| owner.host_container_state())
+            .into()
+    }
+
+    pub(crate) fn set_host_container_state(
+        &self,
+        state: KjRc<ffi::HostContainerState>,
+    ) -> Result<()> {
+        let owner = self.container()?;
+        owner.require_not_broken()?;
+        if !owner.is_root() {
+            return Err(kj::failed!(
+                "jsg.Error: Container attachment requires a root owner."
+            ));
+        }
+        owner.revoke_host_container_state();
+        *owner.host_container_state.borrow_mut() = Some(state);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_host_container_tenant(&self) -> Box<crate::cluster::ResultTask> {
+        let owner = self.clone_host_container_hooks();
+        Box::new(crate::cluster::ResultTask(
+            async move {
+                let tenant = owner.host_container_tenant()?;
+                tenant.container()?.get_actor().await?;
+                tenant.require_host_container_tenant(&owner)
+            }
+            .boxed_local(),
+        ))
+    }
+
+    pub(crate) fn require_host_container_tenant(&self, owner: &ActorHooks) -> Result<()> {
+        let tenant = self.container()?;
+        let owner = owner.container()?;
+        tenant.require_not_broken()?;
+        owner.require_not_broken()?;
+        let is_declared_tenant = owner
+            .facets
+            .borrow()
+            .get("tenant")
+            .is_some_and(|current| Rc::ptr_eq(current, &tenant));
+        if !owner.is_root()
+            || !is_declared_tenant
+            || !tenant
+                .parent()?
+                .is_some_and(|parent| Rc::ptr_eq(&parent, &owner))
+        {
+            return Err(kj::failed!(
+                "jsg.Error: Container attachments require the host's declared tenant facet."
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host_container_tenant(&self) -> Result<Box<ActorHooks>> {
+        let owner = self.container()?;
+        let tenant = owner
+            .facets
+            .borrow()
+            .get("tenant")
+            .cloned()
+            .ok_or_else(|| kj::failed!("jsg.Error: The host has no declared tenant facet."))?;
+        let hooks = Box::new(ActorHooks(Weak::clone(&tenant.this)));
+        hooks.require_host_container_tenant(self)?;
+        Ok(hooks)
+    }
+
+    pub(crate) fn reset_host_container_tenant(&self, owner: &ActorHooks) -> Result<()> {
+        self.require_host_container_tenant(owner)?;
+        let tenant = self.container()?;
+        let reason = kj::disconnected!("Container execution changed.");
+        tenant.cancel_on_broken();
+        tenant.cancel_shutdown();
+        let actor = tenant.actor.borrow_mut().take();
+        let children = std::mem::take(&mut *tenant.facets.borrow_mut());
+        for child in children.values() {
+            child.abort(Some(reason.clone()));
+        }
+        if let Some(actor) = &actor {
+            ffi::actor_abort(actor, cxx::KjException::from(reason));
+        }
+        *tenant.manager.borrow_mut() = None;
+        Ok(())
+    }
+
+    pub(crate) fn host_container_idle_finished(&self) {
+        if let Some(owner) = self.0.upgrade()
+            && !owner.active.get()
+            && owner.broken_reason.borrow().is_none()
+        {
+            owner.inactive();
+        }
+    }
+
+    pub(crate) fn host_container_active(&self) -> Result<bool> {
+        let owner = self.container()?;
+        owner.require_not_broken()?;
+        Ok(owner.active.get())
     }
 
     pub(crate) fn stamp_cause(&self, metadata: Pin<&mut RequestMetadata>) {

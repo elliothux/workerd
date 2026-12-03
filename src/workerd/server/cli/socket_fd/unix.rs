@@ -63,6 +63,21 @@ pub fn control_file(fd: u32) -> io::Result<std::fs::File> {
     inherited.try_clone_to_owned().map(std::fs::File::from)
 }
 
+pub fn host_extension_socket(fd: u32) -> io::Result<std::os::fd::OwnedFd> {
+    let owned = std::os::fd::OwnedFd::from(control_file(fd)?);
+    let socket = socket2::SockRef::from(&owned);
+    if socket.r#type()? != socket2::Type::STREAM
+        || !socket.local_addr()?.is_unix()
+        || !socket.peer_addr()?.is_unix()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a connected Unix stream socket",
+        ));
+    }
+    Ok(owned)
+}
+
 /// Whether the socket is listening, or `None` where the OS cannot say (macOS has no
 /// `SO_ACCEPTCONN`; the server finds out at the first `accept()`).
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]

@@ -57,6 +57,8 @@ wd_cc_library(
 wd_cc_library(
     name = "worker-factory",
     srcs = [
+        "host-extension.c++",
+        "host-extension.h",
         "worker-factory.c++",
         "worker-factory-actor.c++",
         "worker-factory-impl.h",
@@ -77,6 +79,7 @@ wd_cc_library(
         "//src/workerd/api:pyodide",
         "//src/workerd/io",
         "//src/workerd/io:bundle-fs",
+        "//src/workerd/io:host-extension_capnp",
         "//src/workerd/io:otlp-span-submitter",
         "//src/workerd/io:worker-entrypoint",
         "//src/workerd/jsg",
@@ -87,6 +90,9 @@ wd_cc_library(
         "//src/workerd/server:container-client",
         "//src/workerd/server:facet-tree-index",
         "//src/workerd/server:fallback-service",
+        "//src/workerd/server:host-container",
+        "//src/workerd/server:standalone-isolate-limits",
+        "//src/workerd/server:standalone-resource-limits",
         "//src/workerd/server:workerd-api",
         "//src/workerd/server:workerd_capnp",
         "//src/workerd/server/server:bridge.rs@cxx",

@@ -49,6 +49,7 @@ kj::Own<WorkerFactory> factory_new(const ProcessState& process,
     const FactoryOptions& options);
 BuildInfo build_info();
 ::rust::String newest_compat_date();
+::rust::String compatibility_catalog();
 [[noreturn]] void cli_exit(int32_t code);
 void kj_log(uint8_t severity, ::rust::Str file, uint32_t line, ::rust::Str message);
 void json_log_to_stderr(uint8_t severity, ::rust::Str file, uint32_t line, ::rust::Str message);

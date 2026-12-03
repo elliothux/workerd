@@ -74,6 +74,8 @@ kj::String currentDateStr();
 // earlier of today's date and MAXIMUM_COMPATIBILITY_DATE.
 kj::String newestCompatDateStr();
 
+kj::String compatibilityCatalogJson();
+
 // These values come from src/workerd/io/compatibility-date.capnp
 static constexpr uint64_t COMPAT_ENABLE_FLAG_ANNOTATION_ID = 0xb6dabbc87cd1b03eull;
 static constexpr uint64_t COMPAT_DISABLE_FLAG_ANNOTATION_ID = 0xd145cf1adc42577cull;

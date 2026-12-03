@@ -170,7 +170,7 @@ class Worker: public kj::AtomicRefcounted {
 
   explicit Worker(kj::Own<const Script> script,
       kj::Own<WorkerObserver> metrics,
-      kj::FunctionParam<void(jsg::Lock& lock,
+      kj::FunctionParam<kj::Maybe<jsg::V8Ref<v8::Function>>(jsg::Lock& lock,
           const Api& api,
           v8::Local<v8::Object> target,
           v8::Local<v8::Object> ctxExports)> compileBindings,
@@ -183,6 +183,8 @@ class Worker: public kj::AtomicRefcounted {
   // properties to `target`. It also compiles the `ctx.exports` object and writes it to
   // `ctxExports`. Note that it is permissible for this callback to save a handle to `ctxExports`
   // and fill it in later if needed, as long as it is filled in before any requests are started.
+  // An optional config-owned synchronous export policy receives the main module namespace
+  // before entrypoint discovery; its closure keeps private capabilities outside tenant env.
 
   ~Worker() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(Worker);
@@ -1090,7 +1092,7 @@ class Worker::Actor final: public kj::Refcounted {
     virtual kj::Maybe<uint32_t> getEventTimeout() = 0;
   };
 
-  class FacetManager {
+  class FacetManager: public HostContainerOwner {
    public:
     // Information needed to start a facet.
     struct StartInfo {
@@ -1103,6 +1105,10 @@ class Worker::Actor final: public kj::Refcounted {
 
       // ctx.id for the child object.
       Worker::Actor::Id id;
+
+      // A trusted host may flatten logical facets below a private supervisor actor. Preserve
+      // the logical tree's depth for descendants. Public ctx.facets never supplies this field.
+      kj::Maybe<uint> logicalDepth;
 
       // Ensures `actorClass` is a fully-resolved channel.
       //
@@ -1275,6 +1281,9 @@ class Worker::Actor final: public kj::Refcounted {
   //   rather than have WorkerEntrypoint create it on the first request? We'd have to plumb through
   //   some more information to the place where `Actor` is created, which might be uglier than it's
   //   worth.
+
+  // Refresh the native Container monitor after a trusted host startup has been proved.
+  kj::Promise<void> hostContainerStarted();
 
   // Get the `ctx` object for this actor.
   jsg::JsObject getCtx(jsg::Lock& js);

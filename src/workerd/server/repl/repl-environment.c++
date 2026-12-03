@@ -299,7 +299,8 @@ void ReplEnvironment::compileWorker() {
 
   worker = kj::atomicRefcounted<Worker>(kj::atomicAddRef(*script),
       kj::atomicRefcounted<WorkerObserver>(),
-      [this](jsg::Lock& js, const Worker::Api& api, v8::Local<v8::Object>, v8::Local<v8::Object>) {
+      [this](jsg::Lock& js, const Worker::Api& api, v8::Local<v8::Object>,
+          v8::Local<v8::Object>) -> kj::Maybe<jsg::V8Ref<v8::Function>> {
     // `target` is the env of a modules worker; `workerd` goes on the global scope instead.
     auto control = js.alloc<ReplControl>(*this, RELEASE_VERSION);
     js.global().set(js, "workerd"_kj, WorkerdApi::from(api).wrapReplControl(js, kj::mv(control)));
@@ -315,7 +316,9 @@ void ReplEnvironment::compileWorker() {
     auto record =
         jsg::NonModuleScript::compile(js, OUTCOMES_SCRIPT, "repl-outcomes.js"_kj).runAndReturn(js);
     recordOutcome = jsg::JsRef(js, KJ_ASSERT_NONNULL(record.tryCast<jsg::JsFunction>()));
-  }, IsolateObserver::StartType::COLD, SpanParent(nullptr),
+    return kj::none;
+  },
+      IsolateObserver::StartType::COLD, SpanParent(nullptr),
       Worker::Lock::TakeSynchronously(kj::none), errorReporter);
   errorReporter.check("worker");
 }

@@ -47,6 +47,13 @@ pub struct GlobalArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// print the compiled compatibility catalog as JSON
+    #[command(long_about = "Prints the compiled compatibility catalog as deterministic JSON.")]
+    CompatibilityCatalog,
+
+    /// print the private native Container attachment protocol version
+    ContainerProtocolVersion,
+
     #[command(override_help = help::SERVE)]
     Serve {
         #[command(flatten)]
@@ -210,6 +217,9 @@ pub struct ServeArgs {
 
     #[arg(long, value_name = "fd", value_parser = parse_control_fd)]
     pub control_fd: Option<u32>,
+
+    #[arg(long, value_name = "fd")]
+    pub host_extension_fd: Option<u32>,
 
     #[arg(long = "cluster-addr", value_name = "addr")]
     pub cluster_address: Option<String>,

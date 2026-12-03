@@ -555,6 +555,9 @@ WD_STRONG_BOOL(IsInternalBinding);
 // * WRAPPED: the binding is whatever JS an internal module returns, and the Hyperdrive wrapper
 //   registers a connect override on the zygote's global scope, which the restored Worker's
 //   fresh global scope would lack.
+// * WORKER_LOADER, WORKER_LOADER_FACTORY, HOST_EXTENSION_FACTORY and QUEUE_WIRE_CODEC: static
+//   host bindings must be created on the real Worker. In particular, a static WorkerLoader with
+//   private env access cannot be snapshot-cloned.
 // * LOOPBACK_*: only ever `ctx.exports` entries, built for the real Worker after the zygote has
 //   run; their classes do not transfer.
 bool WorkerdApi::isBindingTransferableThroughSnapshot(Global::Reader global) {
@@ -572,9 +575,12 @@ bool WorkerdApi::isBindingTransferableThroughSnapshot(Global::Reader global) {
     case Global::DURABLE_ACTOR_NAMESPACE:
     case Global::ACTOR_CLASS:
     case Global::UNSAFE_EVAL:
-    case Global::WORKER_LOADER:
     case Global::WORKERD_DEBUG_PORT:
       return true;
+    case Global::WORKER_LOADER:
+    case Global::WORKER_LOADER_FACTORY:
+    case Global::HOST_EXTENSION_FACTORY:
+    case Global::QUEUE_WIRE_CODEC:
     case Global::CRYPTO_KEY:
     case Global::MEMORY_CACHE:
     case Global::WRAPPED:
@@ -788,7 +794,18 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
     case Global::WORKER_LOADER:
       return lock.wrap(context,
           lock.alloc<api::WorkerLoader>(
-              global.getWorkerLoader(), CompatibilityDateValidation::CODE_VERSION));
+              global.getWorkerLoader(), CompatibilityDateValidation::CODE_VERSION, true));
+
+    case Global::WORKER_LOADER_FACTORY:
+      return lock.wrap(
+          context, lock.alloc<api::WorkerLoaderFactory>(global.getWorkerLoaderFactory()));
+
+    case Global::HOST_EXTENSION_FACTORY:
+      return lock.wrap(
+          context, lock.alloc<api::HostExtensionFactory>(global.getHostExtensionFactory()));
+
+    case Global::QUEUE_WIRE_CODEC:
+      return lock.wrap(context, lock.alloc<api::QueueWireCodec>());
 
     case Global::WORKERD_DEBUG_PORT:
       return lock.wrap(context, lock.alloc<WorkerdDebugPortConnector>());
