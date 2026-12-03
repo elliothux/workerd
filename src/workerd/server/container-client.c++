@@ -5,6 +5,7 @@
 #include "container-client.h"
 
 #include "ada.h"
+#include "container-auth.h"
 
 #include <workerd/io/container.capnp.h>
 #include <workerd/io/worker-interface.h>
@@ -17,6 +18,7 @@
 #include <workerd/util/strong-bool.h>
 #include <workerd/util/uuid.h>
 
+#include <openssl/rand.h>
 #include <stdio.h>
 
 #include <capnp/compat/json.h>
@@ -30,6 +32,7 @@
 #include <kj/exception.h>
 #include <kj/string.h>
 
+#include <cmath>
 #include <limits>
 
 namespace workerd::server {
@@ -37,13 +40,72 @@ namespace workerd::server {
 // Whether an exec's stderr is merged into its stdout stream.
 WD_STRONG_BOOL(CombinedOutput);
 
-// Whether an exec was started with a PTY (raw single-stream output) rather than Docker's
-// multiplexed frame protocol.
+// Whether the application process uses a PTY. Private helpers retain Docker's frame protocol.
 WD_STRONG_BOOL(Pty);
 
 namespace {
 
 constexpr uint16_t SIDECAR_INGRESS_PORT = 39001;
+constexpr kj::StringPtr PRIVATE_EXEC_READY = "OC_EXEC_READY_V1\n"_kj;
+
+kj::String privateExecRandomHex() {
+  byte bytes[32];
+  KJ_REQUIRE(RAND_bytes(bytes, sizeof(bytes)) == 1, "Container exec entropy unavailable.");
+  return kj::encodeHex(kj::arrayPtr(bytes));
+}
+
+void setJsonText(capnp::JsonValue::Field::Builder field, kj::StringPtr name, kj::StringPtr value) {
+  field.setName(name);
+  field.initValue().setString(value);
+}
+
+void setJsonNumber(capnp::JsonValue::Field::Builder field, kj::StringPtr name, uint32_t value) {
+  field.setName(name);
+  field.initValue().setNumber(value);
+}
+
+kj::String privateExecStartJson(
+    capnp::List<capnp::Text>::Reader argv, bool pty, uint16_t rows, uint16_t cols) {
+  capnp::MallocMessageBuilder message;
+  auto fields = message.initRoot<capnp::JsonValue>().initObject(4);
+  fields[0].setName("argv");
+  auto args = fields[0].initValue().initArray(argv.size());
+  for (auto i: kj::indices(argv)) args[i].setString(argv[i]);
+  fields[1].setName("pty");
+  fields[1].initValue().setBoolean(pty);
+  setJsonNumber(fields[2], "rows", rows);
+  setJsonNumber(fields[3], "cols", cols);
+  auto body = capnp::JsonCodec().encodeRaw(message.getRoot<capnp::JsonValue>());
+  JSG_REQUIRE(body.size() <= 1048576, Error, "Container exec start request exceeds its limit.");
+  return body;
+}
+
+kj::Promise<void> bootstrapPrivateExec(
+    kj::AsyncIoStream& connection, kj::String key, kj::String start) {
+  byte header[8];
+  byte ready[17];
+  static_assert(PRIVATE_EXEC_READY.size() == sizeof(ready));
+  size_t offset = 0;
+  while (offset < sizeof(ready)) {
+    co_await connection.read(header, sizeof(header));
+    uint32_t length = (uint32_t(header[4]) << 24) | (uint32_t(header[5]) << 16) |
+        (uint32_t(header[6]) << 8) | header[7];
+    KJ_REQUIRE(header[0] == 1 && header[1] == 0 && header[2] == 0 && header[3] == 0 && length > 0 &&
+            length <= sizeof(ready) - offset,
+        "Container exec bootstrap frame rejected.");
+    co_await connection.read(kj::arrayPtr(ready + offset, length));
+    offset += length;
+  }
+  KJ_REQUIRE(kj::arrayPtr(ready).asChars() == PRIVATE_EXEC_READY.asArray(),
+      "Container exec bootstrap marker rejected.");
+  auto decoded = kj::decodeHex(key);
+  KJ_REQUIRE(!decoded.hadErrors && decoded.size() == 32);
+  byte size[] = {byte(start.size() >> 24), byte(start.size() >> 16), byte(start.size() >> 8),
+    byte(start.size())};
+  co_await connection.write(decoded.asPtr());
+  co_await connection.write(kj::arrayPtr(size));
+  co_await connection.write(start.asBytes());
+}
 
 constexpr kj::StringPtr SIDECAR_DNS_SERVERS[] = {
   "1.1.1.1"_kj,
@@ -128,6 +190,7 @@ struct DockerStreamedResponse {
   kj::uint statusCode;
   kj::String statusText;
   kj::Own<kj::AsyncIoStream> connection;
+  kj::Maybe<kj::String> upgrade;
 };
 
 // Validates an absolute path for snapshot use and returns the parsed component path.
@@ -291,7 +354,14 @@ class SharedExecConnection final: public kj::Refcounted {
   explicit SharedExecConnection(kj::Own<kj::AsyncIoStream> connection)
       : connection(kj::mv(connection)) {}
 
+  void disconnect() {
+    inputWrites.cancel("Container exec connection closed.");
+    stdinClosed = true;
+    connection = nullptr;
+  }
+
   kj::Own<kj::AsyncIoStream> connection;
+  kj::Canceler inputWrites;
   bool stdinOpened = false;
   bool stdinClosed = false;
 };
@@ -302,15 +372,19 @@ class DockerExecStdinStream final: public capnp::ExplicitEndOutputStream {
       : sharedConnection(kj::mv(sharedConnection)) {}
 
   kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
-    return sharedConnection->connection->write(buffer);
+    KJ_REQUIRE(sharedConnection->connection.get() != nullptr, "Container exec connection closed.");
+    return sharedConnection->inputWrites.wrap(sharedConnection->connection->write(buffer));
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
-    return sharedConnection->connection->write(pieces);
+    KJ_REQUIRE(sharedConnection->connection.get() != nullptr, "Container exec connection closed.");
+    return sharedConnection->inputWrites.wrap(sharedConnection->connection->write(pieces));
   }
 
   kj::Promise<void> whenWriteDisconnected() override {
-    return sharedConnection->connection->whenWriteDisconnected();
+    if (sharedConnection->connection.get() == nullptr) return kj::READY_NOW;
+    return sharedConnection->inputWrites.wrap(
+        sharedConnection->connection->whenWriteDisconnected());
   }
 
   kj::Promise<void> end() override {
@@ -465,75 +539,6 @@ ParsedAddress parseHostPort(kj::StringPtr str) {
   };
 }
 
-kj::StringPtr signalToString(uint32_t signal) {
-  switch (signal) {
-    case 1:
-      return "SIGHUP"_kj;  // Hangup
-    case 2:
-      return "SIGINT"_kj;  // Interrupt
-    case 3:
-      return "SIGQUIT"_kj;  // Quit
-    case 4:
-      return "SIGILL"_kj;  // Illegal instruction
-    case 5:
-      return "SIGTRAP"_kj;  // Trace trap
-    case 6:
-      return "SIGABRT"_kj;  // Abort
-    case 7:
-      return "SIGBUS"_kj;  // Bus error
-    case 8:
-      return "SIGFPE"_kj;  // Floating point exception
-    case 9:
-      return "SIGKILL"_kj;  // Kill
-    case 10:
-      return "SIGUSR1"_kj;  // User signal 1
-    case 11:
-      return "SIGSEGV"_kj;  // Segmentation violation
-    case 12:
-      return "SIGUSR2"_kj;  // User signal 2
-    case 13:
-      return "SIGPIPE"_kj;  // Broken pipe
-    case 14:
-      return "SIGALRM"_kj;  // Alarm clock
-    case 15:
-      return "SIGTERM"_kj;  // Termination
-    case 16:
-      return "SIGSTKFLT"_kj;  // Stack fault (Linux)
-    case 17:
-      return "SIGCHLD"_kj;  // Child status changed
-    case 18:
-      return "SIGCONT"_kj;  // Continue
-    case 19:
-      return "SIGSTOP"_kj;  // Stop
-    case 20:
-      return "SIGTSTP"_kj;  // Terminal stop
-    case 21:
-      return "SIGTTIN"_kj;  // Background read from tty
-    case 22:
-      return "SIGTTOU"_kj;  // Background write to tty
-    case 23:
-      return "SIGURG"_kj;  // Urgent condition on socket
-    case 24:
-      return "SIGXCPU"_kj;  // CPU limit exceeded
-    case 25:
-      return "SIGXFSZ"_kj;  // File size limit exceeded
-    case 26:
-      return "SIGVTALRM"_kj;  // Virtual alarm clock
-    case 27:
-      return "SIGPROF"_kj;  // Profiling alarm clock
-    case 28:
-      return "SIGWINCH"_kj;  // Window size change
-    case 29:
-      return "SIGIO"_kj;  // I/O now possible
-    case 30:
-      return "SIGPWR"_kj;  // Power failure restart (Linux)
-    case 31:
-      return "SIGSYS"_kj;  // Bad system call
-    default:
-      return "SIGKILL"_kj;
-  }
-}
-
 void writeTarField(kj::ArrayPtr<kj::byte> field, kj::StringPtr value) {
   auto len = kj::min(value.size(), field.size());
   field.write(value.asBytes().first(len));
@@ -591,12 +596,16 @@ kj::Promise<DockerBinaryResponse> dockerApiRequestRaw(kj::Network& network,
     kj::String endpoint,
     kj::Maybe<kj::ArrayPtr<const kj::byte>> body,
     kj::StringPtr contentType,
-    uint64_t maxResponseSize) {
+    uint64_t maxResponseSize,
+    kj::Maybe<kj::String> controlToken = kj::none) {
   kj::HttpHeaderTable headerTable;
   auto address = co_await network.parseAddress(dockerPath);
   auto connection = co_await address->connect();
   auto httpClient = kj::newHttpClient(headerTable, *connection).attach(kj::mv(connection));
   kj::HttpHeaders headers(headerTable);
+  KJ_IF_SOME(token, controlToken) {
+    headers.add(CONTAINER_CONTROL_HEADER, token);
+  }
   headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
 
   KJ_IF_SOME(requestBody, body) {
@@ -624,13 +633,14 @@ kj::Promise<DockerResponse> dockerApiRequest(kj::Network& network,
     kj::String dockerPath,
     kj::HttpMethod method,
     kj::String endpoint,
-    kj::Maybe<kj::String> body = kj::none) {
+    kj::Maybe<kj::String> body = kj::none,
+    kj::Maybe<kj::String> controlToken = kj::none) {
   kj::Maybe<kj::ArrayPtr<const kj::byte>> bodyBytes;
   KJ_IF_SOME(b, body) {
     bodyBytes = b.asBytes();
   }
   auto raw = co_await dockerApiRequestRaw(network, kj::mv(dockerPath), method, kj::mv(endpoint),
-      bodyBytes, "application/json"_kj, MAX_JSON_RESPONSE_SIZE);
+      bodyBytes, "application/json"_kj, MAX_JSON_RESPONSE_SIZE, kj::mv(controlToken));
   co_return DockerResponse{.statusCode = raw.statusCode, .body = kj::str(raw.body.asChars())};
 }
 
@@ -652,7 +662,7 @@ kj::Promise<void> deleteVolume(kj::Network& network, kj::String dockerPath, kj::
   auto response = co_await dockerApiRequest(
       network, kj::mv(dockerPath), kj::HttpMethod::DELETE, kj::str("/volumes/", volumeName));
   if (response.statusCode != 204 && response.statusCode != 404) {
-    KJ_LOG(WARNING, "failed to delete volume", volumeName, response.statusCode, response.body);
+    KJ_LOG(WARNING, "failed to delete volume", response.statusCode);
   }
 }
 
@@ -661,10 +671,9 @@ kj::Promise<void> deleteVolumes(
   kj::Vector<kj::Promise<void>> volumeDeletes;
   volumeDeletes.reserve(snapshotCloneVolumes.size());
   for (auto& volumeName: snapshotCloneVolumes) {
-    auto logName = kj::str(volumeName);
-    volumeDeletes.add(deleteVolume(network, kj::str(dockerPath), kj::mv(volumeName))
-                          .catch_([logName = kj::mv(logName)](kj::Exception&& e) {
-      KJ_LOG(WARNING, "failed to delete volume", logName, e);
+    volumeDeletes.add(
+        deleteVolume(network, kj::str(dockerPath), kj::mv(volumeName)).catch_([](kj::Exception&&) {
+      KJ_LOG(WARNING, "failed to delete volume");
     }));
   }
   co_await kj::joinPromises(volumeDeletes.releaseAsArray());
@@ -748,6 +757,8 @@ kj::Promise<DockerStreamedResponse> readDockerStreamedResponse(
         .statusCode = statusCode,
         .statusText = kj::mv(statusText),
         .connection = kj::mv(prefixedConnection),
+        .upgrade =
+            headers.get(kj::HttpHeaderId::UPGRADE).map([](auto value) { return kj::str(value); }),
       };
     }
 
@@ -799,7 +810,8 @@ void detachEnd(kj::Maybe<kj::Own<capnp::ExplicitEndOutputStream>> stream) {
 kj::Promise<void> demuxDockerExecOutput(kj::AsyncInputStream& input,
     kj::Maybe<kj::Own<capnp::ExplicitEndOutputStream>> stdoutWriter,
     kj::Maybe<kj::Own<capnp::ExplicitEndOutputStream>> stderrWriter,
-    CombinedOutput combinedOutput) {
+    CombinedOutput combinedOutput,
+    kj::Maybe<kj::Promise<void>> runCompletion) {
   kj::Vector<kj::byte> buffer;
   size_t offset = 0;
 
@@ -860,6 +872,9 @@ kj::Promise<void> demuxDockerExecOutput(kj::AsyncInputStream& input,
 
     if (buffer.size() != offset) {
       KJ_FAIL_REQUIRE("Docker exec raw stream ended with a truncated frame header");
+    }
+    KJ_IF_SOME(completion, runCompletion) {
+      co_await completion;
     }
 
     // We need to detach ourselves from the end() as the user might've
@@ -1036,6 +1051,12 @@ kj::Promise<void> ensureSystemImageAvailable(
 
 }  // namespace
 
+void configureHostContainerSecurity(
+    docker_api::Docker::ContainerCreateRequest::HostConfig::Builder hostConfig) {
+  hostConfig.initRestartPolicy().setName("no");
+  hostConfig.initCapDrop(1).set(0, "NET_RAW");
+}
+
 void configureContainerPrivileges(
     docker_api::Docker::ContainerCreateRequest::HostConfig::Builder hostConfig,
     const ContainerPrivileges& privileges) {
@@ -1083,13 +1104,15 @@ struct ContainerClient::EgressMapping {
 
 // Holds all egress mapping state. Stored via kj::Own<EgressState> in ContainerClient
 // so that the EgressMapping type is not visible in container-client.h.
-struct ContainerClient::EgressState {
+struct ContainerClient::EgressState::Data {
   kj::Vector<EgressMapping> mappings;
+  kj::Canceler callbacks;
 };
 
 ContainerClient::ContainerClient(capnp::ByteStreamFactory& byteStreamFactory,
     kj::Timer& timer,
     kj::Network& network,
+    kj::Maybe<kj::Own<IoChannelFactory::SubrequestChannel>> outbound,
     kj::String dockerPath,
     kj::String containerName,
     kj::Maybe<kj::String> imageName,
@@ -1102,6 +1125,7 @@ ContainerClient::ContainerClient(capnp::ByteStreamFactory& byteStreamFactory,
     : byteStreamFactory(byteStreamFactory),
       timer(timer),
       network(network),
+      outbound(kj::mv(outbound)),
       dockerPath(kj::mv(dockerPath)),
       containerName(kj::encodeUriComponent(kj::str(containerName))),
       sidecarContainerName(kj::encodeUriComponent(kj::str(containerName, "-proxy"))),
@@ -1112,13 +1136,62 @@ ContainerClient::ContainerClient(capnp::ByteStreamFactory& byteStreamFactory,
       pendingCleanup(kj::mv(pendingCleanup).fork()),
       cleanupCallback(kj::mv(cleanupCallback)),
       channelTokenHandler(channelTokenHandler),
-      egressState(kj::heap<EgressState>()) {
-  if (!staleSnapshotVolumeCheckScheduled.exchange(true)) {
+      egressState(kj::refcounted<EgressState>()) {
+  if (this->outbound == kj::none && !staleSnapshotVolumeCheckScheduled.exchange(true)) {
     waitUntilTasks.add(warnAboutStaleSnapshotVolumes(network, kj::str(this->dockerPath))
-                           .catch_([](kj::Exception&& e) {
+            .catch_([](kj::Exception&& e) {
       KJ_LOG(WARNING, "failed to inspect snapshot volumes for staleness", e);
     }));
   }
+}
+
+ContainerClient::EgressState::EgressState(): data(kj::heap<Data>()) {}
+ContainerClient::EgressState::~EgressState() noexcept(false) {}
+
+void ContainerClient::EgressState::revoke() {
+  data->callbacks.cancel("Container attachment revoked.");
+  data->mappings.clear();
+}
+
+void ContainerClient::setHostEgressState(kj::Own<EgressState> state) {
+  JSG_REQUIRE(outbound != kj::none, Error, "The Container has no host attachment.");
+  if (state.get() == egressState.get()) return;
+  revokeHostCallbacks();
+  egressState = kj::mv(state);
+}
+
+void ContainerClient::revokeHostCallbacks() {
+  executionCallbacks.cancel("Container execution callbacks revoked.");
+  reverseCallbackTask = kj::none;
+}
+
+kj::Promise<void> ContainerClient::wrapCallbacks(kj::Promise<void> task) {
+  return executionCallbacks.wrap(egressState->data->callbacks.wrap(kj::mv(task)));
+}
+
+void ContainerClient::setHostCredentials(kj::String control, kj::String callback) {
+  JSG_REQUIRE(
+      outbound != kj::none && control.size() == 64 && callback.size() == 64 && control != callback,
+      Error, "Invalid Container provider credentials.");
+  if ((controlToken != kj::none &&
+          !containerTokenMatches(KJ_ASSERT_NONNULL(controlToken), control)) ||
+      (callbackToken != kj::none &&
+          !containerTokenMatches(KJ_ASSERT_NONNULL(callbackToken), callback)))
+    revokeHostCallbacks();
+  controlToken = kj::mv(control);
+  callbackToken = kj::mv(callback);
+}
+
+void ContainerClient::setHostActivityFactory(kj::Function<kj::Own<void>()> factory) {
+  JSG_REQUIRE(outbound != kj::none, Error, "The Container has no host attachment.");
+  hostActivityFactory = kj::mv(factory);
+}
+
+kj::Own<void> ContainerClient::startHostActivity() {
+  KJ_IF_SOME(factory, hostActivityFactory) {
+    return factory();
+  }
+  return {};
 }
 
 ContainerClient::~ContainerClient() noexcept(false) {
@@ -1129,7 +1202,16 @@ void ContainerClient::shutdown() {
   if (shutdownStarted) return;
   shutdownStarted = true;
 
+  revokeHostCallbacks();
+  // Standalone clients own their mappings; private clients share the Root owner state.
+  if (outbound == kj::none) egressState->revoke();
   stopEgressListener();
+
+  // The host authority owns private lease termination across native owner retirement and restart.
+  if (outbound != kj::none) {
+    cleanupCallback(kj::READY_NOW);
+    return;
+  }
 
   // Remove the application before deleting its cloned volumes and network-namespace sidecar.
   // Waiting for each removal ensures shutdown does not report completion while Docker is still
@@ -1165,6 +1247,7 @@ class ContainerClient::DockerPort final: public rpc::Container::Port::Server,
         pumpTasks(*this) {}
 
   kj::Promise<void> connect(ConnectContext context) override {
+    auto activity = containerClient.startHostActivity();
     auto mappedPort = JSG_REQUIRE_NONNULL(containerClient.sidecarIngressHostPort, Error,
         "connect(): Container ingress proxy is not running.");
 
@@ -1174,9 +1257,13 @@ class ContainerClient::DockerPort final: public rpc::Container::Port::Server,
 
     kj::HttpHeaderTable::Builder headerTableBuilder;
     auto xDstAddrHeader = headerTableBuilder.add("X-Dst-Addr");
+    auto controlHeader = headerTableBuilder.add(CONTAINER_CONTROL_HEADER);
     auto headerTable = headerTableBuilder.build();
     kj::HttpHeaders headers(*headerTable);
     headers.set(xDstAddrHeader, kj::str(dstAddr));
+    KJ_IF_SOME(token, containerClient.controlToken) {
+      headers.set(controlHeader, token);
+    }
 
     auto proxyConnection = co_await address->connect();
     auto httpClient = kj::newHttpClient(*headerTable, *proxyConnection)
@@ -1216,9 +1303,10 @@ class ContainerClient::DockerPort final: public rpc::Container::Port::Server,
     auto downPump =
         connectionRef.pumpTo(downEndRef).then([&downEndRef](uint64_t) { return downEndRef.end(); });
 
-    pumpTasks.add(
+    pumpTasks.add(containerClient.wrapCallbacks(
         kj::joinPromisesFailFast(kj::arr(kj::mv(upPump), kj::mv(downPump)))
-            .attach(kj::mv(httpClient), kj::mv(upEnd), kj::mv(connection), kj::mv(downEnd)));
+            .attach(kj::mv(httpClient), kj::mv(upEnd), kj::mv(connection), kj::mv(downEnd),
+                kj::mv(activity))));
     co_return;
   }
 
@@ -1234,7 +1322,11 @@ class ContainerClient::DockerPort final: public rpc::Container::Port::Server,
     // the ByteStreams, so ignore them (and other uninteresting errors such as OVERLOADED). Log
     // anything unexpected so that genuine failures are not silently swallowed.
     if (isInterestingException(exception)) {
-      KJ_LOG(ERROR, "container tunnel pump task failed", exception);
+      if (containerClient.outbound != kj::none) {
+        KJ_LOG(ERROR, "container tunnel pump task failed");
+      } else {
+        KJ_LOG(ERROR, "container tunnel pump task failed", exception);
+      }
     }
   }
 };
@@ -1248,12 +1340,20 @@ class ContainerClient::DockerProcessHandle final: public rpc::Container::Process
       kj::Maybe<capnp::ByteStream::Client> stdoutWriter,
       kj::Maybe<capnp::ByteStream::Client> stderrWriter,
       CombinedOutput combinedOutput,
-      Pty pty)
+      Pty pty,
+      bool processStarted,
+      kj::Maybe<kj::ForkedPromise<int32_t>> terminal = kj::none,
+      kj::Maybe<kj::String> privateKey = kj::none,
+      kj::Maybe<kj::Promise<void>> runCompletion = kj::none)
       : containerClient(containerClient.addRef()),
         execId(kj::mv(execId)),
         killToken(kj::mv(killToken)),
         pty(pty),
-        sharedConnection(kj::refcounted<SharedExecConnection>(kj::mv(connection))) {
+        sharedConnection(kj::refcounted<SharedExecConnection>(kj::mv(connection))),
+        processStarted(processStarted),
+        terminal(kj::mv(terminal)),
+        privateKey(kj::mv(privateKey)) {
+    auto activity = this->containerClient->startHostActivity();
     kj::Maybe<kj::Own<capnp::ExplicitEndOutputStream>> stdoutStream = kj::none;
     KJ_IF_SOME(out, stdoutWriter) {
       stdoutStream = this->containerClient->byteStreamFactory.capnpToKjExplicitEnd(out);
@@ -1261,13 +1361,19 @@ class ContainerClient::DockerProcessHandle final: public rpc::Container::Process
       stdoutStream = capnp::ExplicitEndOutputStream::wrap(newNullOutputStream(), []() {});
     }
 
-    if (pty) {
+    if (pty && this->privateKey == kj::none) {
       // A PTY hijacks the connection as a single raw stream that merges stdout and stderr, so copy
       // it straight through to stdout instead of demultiplexing Docker's frame protocol. stderr is
       // always combined into stdout when a PTY is active, so there is no separate stderr stream.
       auto task = copyRawExecOutput(*sharedConnection->connection, kj::mv(stdoutStream))
-                      .attach(this->containerClient->addRef(), kj::addRef(*sharedConnection));
-      streamClosedTask = kj::mv(task).fork();
+                      .attach(this->containerClient->addRef(), kj::addRef(*sharedConnection),
+                          kj::mv(activity));
+      streamClosedTask =
+          this->containerClient
+              ->wrapCallbacks(kj::mv(task).attach(kj::defer(
+                  [shared = kj::addRef(*sharedConnection)]() mutable { shared->disconnect(); })))
+              .eagerlyEvaluate(nullptr)
+              .fork();
       return;
     }
 
@@ -1278,38 +1384,47 @@ class ContainerClient::DockerProcessHandle final: public rpc::Container::Process
       stderrStream = capnp::ExplicitEndOutputStream::wrap(newNullOutputStream(), []() {});
     }
 
-    // Always drain the Docker exec stream. This lets wait() use stream closure as the primary
-    // process-completion signal, even when stdout/stderr are ignored.
-    auto task = demuxDockerExecOutput(
-        *sharedConnection->connection, kj::mv(stdoutStream), kj::mv(stderrStream), combinedOutput)
-                    .attach(this->containerClient->addRef(), kj::addRef(*sharedConnection));
-    streamClosedTask = kj::mv(task).fork();
+    // Drain output independently of process exit, including bytes from descendants that keep
+    // stdout/stderr open after the inspected process has exited.
+    auto task = demuxDockerExecOutput(*sharedConnection->connection, kj::mv(stdoutStream),
+        kj::mv(stderrStream), combinedOutput, kj::mv(runCompletion))
+                    .attach(this->containerClient->addRef(), kj::addRef(*sharedConnection),
+                        kj::mv(activity));
+    streamClosedTask =
+        this->containerClient
+            ->wrapCallbacks(kj::mv(task).attach(kj::defer(
+                [shared = kj::addRef(*sharedConnection)]() mutable { shared->disconnect(); })))
+            .eagerlyEvaluate(nullptr)
+            .fork();
   }
 
   kj::Promise<void> wait(WaitContext context) override {
+    auto activity = containerClient->startHostActivity();
     waitStarted = true;
     if (!sharedConnection->stdinOpened && !sharedConnection->stdinClosed) {
       sharedConnection->connection->shutdownWrite();
       sharedConnection->stdinClosed = true;
     }
 
-    co_await KJ_ASSERT_NONNULL(streamClosedTask).addBranch();
+    KJ_IF_SOME(cached, terminal) {
+      context.getResults().setExitCode(co_await cached.addBranch());
+      co_return;
+    }
 
-    // Docker's exec-inspect state can lag slightly behind the hijacked stream closing, so after
-    // we observe EOF we allow a short bounded retry window to obtain the final exit code.
-    for (auto attempt: kj::zeroTo(20)) {
+    // Descendants can retain stdout/stderr after the process exits. Only process state determines
+    // exitCode; the independent attach pump keeps those streams open until their own EOF.
+    for (;;) {
       auto inspect = co_await containerClient->inspectExec(execId);
-      if (!inspect.running) {
+      processStarted = processStarted || inspect.running || inspect.pid != 0;
+      if (!inspect.running && (processStarted || sharedConnection->connection.get() == nullptr)) {
+        // A false/zero inspect before spawn is not an exit proof. EOF also covers commands that
+        // finish before Docker exposes their PID, while retaining any stream failure.
+        if (!processStarted) co_await KJ_ASSERT_NONNULL(streamClosedTask).addBranch();
         context.getResults().setExitCode(inspect.exitCode);
         co_return;
       }
-
-      if (attempt + 1 < 20) {
-        co_await containerClient->timer.afterDelay(50 * kj::MILLISECONDS);
-      }
+      co_await containerClient->timer.afterDelay(50 * kj::MILLISECONDS);
     }
-
-    JSG_FAIL_REQUIRE(Error, "Docker exec stream closed before exit status became available.");
   }
 
   kj::Promise<void> stdinWriter(StdinWriterContext context) override {
@@ -1324,6 +1439,12 @@ class ContainerClient::DockerProcessHandle final: public rpc::Container::Process
   }
 
   kj::Promise<void> kill(KillContext context) override {
+    auto signo = context.getParams().getSigno();
+    JSG_REQUIRE(signo >= 1 && signo <= 64, Error, "Invalid signal number.");
+    KJ_IF_SOME(key, privateKey) {
+      co_await containerClient->privateExecControl(killToken, key, "signal", signo);
+      co_return;
+    }
     // The exec's wrapper shell records its container-namespaced PID to a file keyed by killToken
     // (see createExec). Read that PID inside the container and signal it. This works regardless of
     // whether the container shares the host PID namespace, unlike signalling by the host PID that
@@ -1338,6 +1459,11 @@ class ContainerClient::DockerProcessHandle final: public rpc::Container::Process
     JSG_REQUIRE(pty.toBool(), Error,
         "resize() can only be called on a process that was started with a PTY.");
     auto params = context.getParams();
+    KJ_IF_SOME(key, privateKey) {
+      co_await containerClient->privateExecControl(
+          killToken, key, "resize", 0, params.getRows(), params.getCols());
+      co_return;
+    }
     co_await containerClient->resizeExec(execId, params.getCols(), params.getRows());
   }
 
@@ -1348,7 +1474,10 @@ class ContainerClient::DockerProcessHandle final: public rpc::Container::Process
   Pty pty;
   kj::Own<SharedExecConnection> sharedConnection;
   bool waitStarted = false;
+  bool processStarted;
   kj::Maybe<kj::ForkedPromise<void>> streamClosedTask;
+  kj::Maybe<kj::ForkedPromise<int32_t>> terminal;
+  kj::Maybe<kj::String> privateKey;
 };
 
 // ConnectResponse adapter for TCP egress. Since we've already accepted the sidecar's HTTP
@@ -1450,6 +1579,22 @@ class EgressHttpService final: public kj::HttpService {
       kj::AsyncIoStream& connection,
       ConnectResponse& response,
       kj::HttpConnectSettings settings) override {
+    return containerClient.wrapCallbacks(
+        connectImpl(host, headers, connection, response, settings));
+  }
+
+  kj::Promise<void> connectImpl(kj::StringPtr host,
+      const kj::HttpHeaders& headers,
+      kj::AsyncIoStream& connection,
+      ConnectResponse& response,
+      kj::HttpConnectSettings settings) {
+    if (containerClient.outbound != kj::none &&
+        !containerCallbackAuthorized(containerClient.callbackToken, headers)) {
+      kj::HttpHeaders rejection(headerTable);
+      auto body = response.reject(401, "Unauthorized", rejection, uint64_t(0));
+      co_return;
+    }
+    auto activity = containerClient.startHostActivity();
     auto destAddr = kj::str(host);
     if (co_await handleConnectMode(destAddr, headers, connection, response, "X-Tls-Sni",
             /*defaultPort=*/443, EgressProtocol::HTTPS)) {
@@ -1570,6 +1715,14 @@ class EgressHttpService final: public kj::HttpService {
       co_return;
     }
 
+    KJ_IF_SOME(outbound, containerClient.outbound) {
+      IoChannelFactory::SubrequestMetadata metadata;
+      auto worker = outbound->startRequest(kj::mv(metadata));
+      TcpEgressConnectResponse response;
+      kj::HttpHeaders headers(headerTable);
+      co_await worker->connect(destAddr, headers, connection, response, {});
+      co_return;
+    }
     auto addr = co_await containerClient.network.parseAddress(destAddr);
     auto destConn = co_await addr->connect();
     co_await pumpBidirectional(connection, *destConn);
@@ -1631,7 +1784,8 @@ kj::Promise<uint16_t> ContainerClient::startEgressListener(
   auto& httpServerRef = *httpServer;
 
   egressHttpServer = httpServer.attach(kj::mv(service));
-
+  // Private callbacks use reverse streams; the standalone sidecar port flag remains valid.
+  if (outbound != kj::none) co_return 39001;
   auto addr = co_await network.parseAddress(kj::str(listenAddress, ":", port));
   // The gateway IP from Docker's bridge network is not always bindable on the host.
   // On WSL with Docker Desktop, 172.17.0.1 lives inside the Docker VM, not on the WSL host's
@@ -1658,6 +1812,7 @@ kj::Promise<uint16_t> ContainerClient::startEgressListener(
 }
 
 void ContainerClient::stopEgressListener() {
+  reverseCallbackTask = kj::none;
   egressListenerTask = kj::none;
   egressHttpServer = kj::none;
   egressListenerStarted.store(false, std::memory_order_release);
@@ -1700,8 +1855,9 @@ kj::Promise<void> ContainerClient::readCACert() {
   auto ingressPort = KJ_REQUIRE_NONNULL(
       sidecarIngressHostPort, "Cannot read CA cert: sidecar ingress port not known");
 
-  auto response = co_await dockerApiRequest(
-      network, kj::str("127.0.0.1:", ingressPort), kj::HttpMethod::GET, kj::str("/ca"));
+  auto response =
+      co_await dockerApiRequest(network, kj::str("127.0.0.1:", ingressPort), kj::HttpMethod::GET,
+          kj::str("/ca"), kj::none, controlToken.map([](auto& token) { return kj::str(token); }));
 
   JSG_REQUIRE(response.statusCode == 200, Error,
       "Failed to read CA cert from sidecar: ", response.statusCode, " ", response.body);
@@ -1817,6 +1973,7 @@ kj::Promise<kj::Maybe<ContainerClient::SidecarInspectResponse>> ContainerClient:
 kj::Promise<void> ContainerClient::updateSidecarEgressPort(
     uint16_t ingressHostPort, uint16_t egressPort) {
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::ProxyEverything::Port>();
   capnp::MallocMessageBuilder message;
   auto jsonRoot = message.initRoot<docker_api::ProxyEverything::Port>();
@@ -1824,7 +1981,8 @@ kj::Promise<void> ContainerClient::updateSidecarEgressPort(
 
   auto body = codec.encode(jsonRoot);
   auto response = co_await dockerApiRequest(network, kj::str("127.0.0.1:", ingressHostPort),
-      kj::HttpMethod::PUT, kj::str("/egress"), kj::mv(body));
+      kj::HttpMethod::PUT, kj::str("/egress"), kj::mv(body),
+      controlToken.map([](auto& token) { return kj::str(token); }));
 
   JSG_REQUIRE(response.statusCode >= 200 && response.statusCode < 300, Error,
       "Updating sidecar egress port failed with: ", response.statusCode, " ", response.body);
@@ -1833,6 +1991,7 @@ kj::Promise<void> ContainerClient::updateSidecarEgressPort(
 kj::Promise<void> ContainerClient::updateSidecarEgressConfig(
     uint16_t ingressHostPort, uint16_t egressPort) {
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::ProxyEverything::Port>();
   capnp::MallocMessageBuilder message;
   auto jsonRoot = message.initRoot<docker_api::ProxyEverything::Port>();
@@ -1851,7 +2010,8 @@ kj::Promise<void> ContainerClient::updateSidecarEgressConfig(
 
   auto body = codec.encode(jsonRoot);
   auto response = co_await dockerApiRequest(network, kj::str("127.0.0.1:", ingressHostPort),
-      kj::HttpMethod::PUT, kj::str("/egress"), kj::mv(body));
+      kj::HttpMethod::PUT, kj::str("/egress"), kj::mv(body),
+      controlToken.map([](auto& token) { return kj::str(token); }));
 
   JSG_REQUIRE(response.statusCode >= 200 && response.statusCode < 300, Error,
       "Updating sidecar egress config failed with: ", response.statusCode, " ", response.body);
@@ -1863,20 +2023,25 @@ kj::Promise<void> ContainerClient::createContainer(kj::StringPtr effectiveImage,
     kj::ArrayPtr<const SnapshotRestoreMount> restoreMounts,
     rpc::Container::StartParams::Reader params) {
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::Docker::ContainerCreateRequest>();
   capnp::MallocMessageBuilder message;
   auto jsonRoot = message.initRoot<docker_api::Docker::ContainerCreateRequest>();
   jsonRoot.setImage(resolveContainerImage(effectiveImage));
-  // Add entrypoint if provided
+  // A nonempty override replaces both image startup fields; an empty list keeps image defaults.
   KJ_IF_SOME(ep, entrypoint) {
-    auto jsonCmd = jsonRoot.initCmd(ep.size());
-    for (uint32_t i: kj::zeroTo(ep.size())) {
-      jsonCmd.set(i, ep[i]);
+    if (ep.size() > 0) {
+      auto jsonEntrypoint = jsonRoot.initEntrypoint(ep.size());
+      for (uint32_t i: kj::zeroTo(ep.size())) {
+        jsonEntrypoint.set(i, ep[i]);
+      }
+      jsonRoot.initCmd(0);
     }
   }
 
   auto envSize = environment.map([](auto& env) { return env.size(); }).orDefault(0);
-  auto jsonEnv = jsonRoot.initEnv(envSize + kj::size(defaultEnv));
+  auto defaultEnvSize = outbound == kj::none ? kj::size(defaultEnv) : 0;
+  auto jsonEnv = jsonRoot.initEnv(envSize + defaultEnvSize);
 
   KJ_IF_SOME(env, environment) {
     for (uint32_t i: kj::zeroTo(env.size())) {
@@ -1884,20 +2049,24 @@ kj::Promise<void> ContainerClient::createContainer(kj::StringPtr effectiveImage,
     }
   }
 
-  for (uint32_t i: kj::zeroTo(kj::size(defaultEnv))) {
+  for (uint32_t i: kj::zeroTo(defaultEnvSize)) {
     jsonEnv.set(envSize + i, defaultEnv[i]);
   }
 
   auto hostConfig = jsonRoot.initHostConfig();
   // We need to set a restart policy to avoid having ambiguous states
   // where the container we're managing is stuck at "exited" state.
-  hostConfig.initRestartPolicy().setName("on-failure");
+  if (outbound != kj::none) {
+    configureHostContainerSecurity(hostConfig);
+  } else {
+    hostConfig.initRestartPolicy().setName("on-failure");
+  }
 
   hostConfig.setNetworkMode(kj::str("container:", sidecarContainerName));
 
   // When containersPidNamespace is NOT enabled, use host PID namespace for backwards compatibility.
   // This allows the container to see processes on the host.
-  if (!params.getCompatibilityFlags().getContainersPidNamespace()) {
+  if (outbound == kj::none && !params.getCompatibilityFlags().getContainersPidNamespace()) {
     hostConfig.setPidMode("host");
   }
 
@@ -1927,7 +2096,9 @@ kj::Promise<void> ContainerClient::createContainer(kj::StringPtr effectiveImage,
   }
   configureContainerPrivileges(hostConfig, privileges);
 
-  co_await ensureSystemImageAvailable(network, dockerPath, effectiveImage);
+  if (outbound == kj::none) {
+    co_await ensureSystemImageAvailable(network, dockerPath, effectiveImage);
+  }
   auto response = co_await dockerApiRequest(network, kj::str(dockerPath), kj::HttpMethod::POST,
       kj::str("/containers/create?name=", containerName), codec.encode(jsonRoot));
 
@@ -1936,6 +2107,9 @@ kj::Promise<void> ContainerClient::createContainer(kj::StringPtr effectiveImage,
   // because Docker may take a moment to fully release the container name after removal.
   constexpr int MAX_RETRIES = 3;
   constexpr auto RETRY_DELAY = 100 * kj::MILLISECONDS;
+
+  JSG_REQUIRE(outbound == kj::none || response.statusCode != 409, Error,
+      "Container execution identity already exists.");
 
   for (int attempt = 0; response.statusCode == 409 && attempt < MAX_RETRIES; ++attempt) {
     co_await removeContainer(network, kj::str(dockerPath), kj::str(containerName));
@@ -1960,6 +2134,7 @@ kj::Promise<kj::String> ContainerClient::createExec(capnp::List<capnp::Text>::Re
     bool attachStderr,
     kj::StringPtr killToken) {
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::Docker::ExecCreateRequest>();
 
   capnp::MallocMessageBuilder message;
@@ -1967,25 +2142,23 @@ kj::Promise<kj::String> ContainerClient::createExec(capnp::List<capnp::Text>::Re
   request.setAttachStdin(true);
   request.setAttachStdout(attachStdout);
   request.setAttachStderr(attachStderr);
-  request.setTty(params.hasPty());
+  request.setTty(outbound == kj::none && params.hasPty());
 
-  // Wrap the user command in a small shell prologue that records the process's own
-  // container-namespaced PID before exec'ing the real command. Docker's exec-inspect only reports
-  // the process PID in the daemon's (host) PID namespace, which is not addressable from inside the
-  // container when it runs in its own PID namespace, so kill() reads this recorded PID instead.
-  // The `exec "$@"` replaces the shell in place, so the recorded PID ($$) is exactly the PID the
-  // user command runs as, and argv is preserved unchanged.
-  auto pidFile = killTokenPidFile(killToken);
-  auto prologue = kj::str("echo $$ > ", pidFile, "; exec \"$@\"");
-
-  auto jsonCmd = request.initCmd(cmd.size() + 4);
-  jsonCmd.set(0, "/bin/sh"_kj);
-  jsonCmd.set(1, "-c"_kj);
-  jsonCmd.set(2, prologue);
-  // A conventional argv[0] for the wrapper shell; "$@" starts at the next argument.
-  jsonCmd.set(3, "sh"_kj);
-  for (auto i: kj::zeroTo(cmd.size())) {
-    jsonCmd.set(i + 4, cmd[i]);
+  if (outbound != kj::none) {
+    auto jsonCmd = request.initCmd(3);
+    jsonCmd.set(0, "/opt/open-compute/exec/helper");
+    jsonCmd.set(1, "--open-compute-exec");
+    jsonCmd.set(2, killToken);
+  } else {
+    // Standalone Docker records the container-namespaced PID before replacing the wrapper shell.
+    auto pidFile = killTokenPidFile(killToken);
+    auto prologue = kj::str("echo $$ > ", pidFile, "; exec \"$@\"");
+    auto jsonCmd = request.initCmd(cmd.size() + 4);
+    jsonCmd.set(0, "/bin/sh"_kj);
+    jsonCmd.set(1, "-c"_kj);
+    jsonCmd.set(2, prologue);
+    jsonCmd.set(3, "sh"_kj);
+    for (auto i: kj::zeroTo(cmd.size())) jsonCmd.set(i + 4, cmd[i]);
   }
 
   if (params.hasEnv()) {
@@ -2016,6 +2189,7 @@ kj::Promise<kj::String> ContainerClient::createExec(capnp::List<capnp::Text>::Re
 kj::Promise<kj::Own<kj::AsyncIoStream>> ContainerClient::startExec(
     kj::String execId, bool tty, uint16_t cols, uint16_t rows) {
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::Docker::ExecStartRequest>();
 
   capnp::MallocMessageBuilder message;
@@ -2082,8 +2256,187 @@ kj::Promise<ContainerClient::ExecInspectResponse> ContainerClient::inspectExec(
   };
 }
 
+kj::Promise<void> ContainerClient::privateExecControl(kj::StringPtr identity,
+    kj::StringPtr key,
+    kj::StringPtr operation,
+    uint32_t signal,
+    uint16_t rows,
+    uint16_t cols) {
+  try {
+    KJ_REQUIRE(operation == "signal" || operation == "resize");
+    capnp::MallocMessageBuilder message;
+    auto fields = message.initRoot<capnp::JsonValue>().initObject(operation == "signal" ? 4 : 5);
+    setJsonText(fields[0], "identity", identity);
+    setJsonText(fields[1], "key", key);
+    setJsonText(fields[2], "op", operation);
+    if (operation == "signal") setJsonNumber(fields[3], "signal", signal);
+    if (operation == "resize") {
+      JSG_REQUIRE(rows > 0 && cols > 0, Error, "Invalid Container exec dimensions.");
+      setJsonNumber(fields[3], "rows", rows);
+      setJsonNumber(fields[4], "cols", cols);
+    }
+    auto port =
+        JSG_REQUIRE_NONNULL(sidecarIngressHostPort, Error, "Container sidecar unavailable.");
+    auto token =
+        kj::str(JSG_REQUIRE_NONNULL(controlToken, Error, "Container credentials unavailable."));
+    auto body = capnp::JsonCodec().encodeRaw(message.getRoot<capnp::JsonValue>());
+    auto response = co_await dockerApiRequestRaw(network, kj::str("127.0.0.1:", port),
+        kj::HttpMethod::POST, kj::str("/open-compute/exec"),
+        kj::ArrayPtr<const byte>(body.asBytes()), "application/json", 4096, kj::mv(token));
+    KJ_REQUIRE(response.statusCode == 200);
+    capnp::MallocMessageBuilder parsed;
+    auto root = parsed.initRoot<capnp::JsonValue>();
+    capnp::JsonCodec().decodeRaw(kj::str(response.body.asChars()), root);
+    KJ_REQUIRE(root.isObject() && root.getObject().size() == 1);
+    auto field = root.getObject()[0];
+    KJ_REQUIRE(
+        field.getName() == "ok" && field.getValue().isBoolean() && field.getValue().getBoolean());
+  } catch (...) {
+    JSG_FAIL_REQUIRE(Error, "Container exec control failed.");
+  }
+}
+
+kj::Promise<kj::Own<kj::AsyncIoStream>> ContainerClient::openPrivateExecRun(
+    kj::StringPtr identity, kj::StringPtr key) {
+  try {
+    capnp::MallocMessageBuilder message;
+    auto fields = message.initRoot<capnp::JsonValue>().initObject(3);
+    setJsonText(fields[0], "identity", identity);
+    setJsonText(fields[1], "key", key);
+    setJsonText(fields[2], "op", "run");
+    auto body = capnp::JsonCodec().encodeRaw(message.getRoot<capnp::JsonValue>());
+    auto port =
+        JSG_REQUIRE_NONNULL(sidecarIngressHostPort, Error, "Container sidecar unavailable.");
+    kj::HttpHeaders headers(headerTable);
+    headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
+    headers.setPtr(kj::HttpHeaderId::CONNECTION, "Upgrade");
+    headers.setPtr(kj::HttpHeaderId::UPGRADE, "open-compute-exec-v1");
+    headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+    headers.set(kj::HttpHeaderId::CONTENT_LENGTH, kj::str(body.size()));
+    headers.add(CONTAINER_CONTROL_HEADER,
+        JSG_REQUIRE_NONNULL(controlToken, Error, "Container credentials unavailable."));
+    auto response = co_await dockerApiStreamedRequest(network, kj::str("127.0.0.1:", port),
+        kj::HttpMethod::POST, kj::str("/open-compute/exec"), headers,
+        kj::ArrayPtr<const byte>(body.asBytes()));
+    KJ_REQUIRE(response.statusCode == 101 &&
+        response.upgrade.map([](auto& value) {
+      return value == "open-compute-exec-v1";
+    }).orDefault(false));
+    co_return kj::mv(response.connection);
+  } catch (...) {
+    JSG_FAIL_REQUIRE(Error, "Container exec control failed.");
+  }
+}
+
+kj::Promise<ContainerClient::PrivateExecResponse> ContainerClient::readPrivateExecFrame(
+    kj::AsyncInputStream& input) {
+  try {
+    byte header[4];
+    co_await input.read(header, sizeof(header));
+    uint32_t size = (uint32_t(header[0]) << 24) | (uint32_t(header[1]) << 16) |
+        (uint32_t(header[2]) << 8) | header[3];
+    KJ_REQUIRE(size > 0 && size <= 4096);
+    auto bytes = kj::heapArray<byte>(size);
+    co_await input.read(bytes.asPtr());
+    capnp::MallocMessageBuilder parsed;
+    auto root = parsed.initRoot<capnp::JsonValue>();
+    capnp::JsonCodec().decodeRaw(kj::str(bytes.asChars()), root);
+    KJ_REQUIRE(root.isObject());
+    bool ok = false;
+    uint seen = 0;
+    kj::String state;
+    kj::String code;
+    PrivateExecResponse result{.spawnFailed = false,
+      .running = false,
+      .drained = false,
+      .pid = 0,
+      .startTicks = kj::str(""),
+      .exitCode = kj::none};
+    for (auto field: root.getObject()) {
+      auto name = field.getName();
+      auto value = field.getValue();
+      uint bit;
+      if (name == "ok") {
+        bit = 1;
+        KJ_REQUIRE(value.isBoolean());
+        ok = value.getBoolean();
+      } else if (name == "code") {
+        bit = 2;
+        KJ_REQUIRE(value.isString());
+        code = kj::str(value.getString());
+      } else if (name == "state") {
+        bit = 4;
+        KJ_REQUIRE(value.isString());
+        state = kj::str(value.getString());
+      } else if (name == "pid" || name == "startTicks" || name == "exitCode") {
+        bit = name == "pid" ? 8 : name == "startTicks" ? 16 : 32;
+        KJ_REQUIRE(value.isNumber());
+        double number = value.getNumber();
+        KJ_REQUIRE(std::isfinite(number) && std::floor(number) == number);
+        if (name == "pid") {
+          KJ_REQUIRE(number > 0 && number <= INT32_MAX);
+          result.pid = static_cast<int32_t>(number);
+        } else if (name == "startTicks") {
+          // JsonValue represents numbers as doubles. Reject values whose identity can lose bits.
+          KJ_REQUIRE(number > 0 && number <= 9007199254740991.0);
+          result.startTicks = kj::str(static_cast<uint64_t>(number));
+        } else {
+          KJ_REQUIRE(number >= 0 && number <= 255);
+          result.exitCode = static_cast<int32_t>(number);
+        }
+      } else {
+        KJ_FAIL_REQUIRE("Unexpected Container exec response field.");
+      }
+      KJ_REQUIRE((seen & bit) == 0);
+      seen |= bit;
+    }
+    KJ_REQUIRE((seen & 1) != 0);
+    if (!ok && code == "SPAWN_FAILED") {
+      KJ_REQUIRE(seen == 7 && state == "spawn-failed");
+      result.spawnFailed = true;
+      co_return result;
+    }
+    if (ok && state == "drained") {
+      KJ_REQUIRE(seen == 5);
+      result.drained = true;
+      co_return result;
+    }
+    KJ_REQUIRE(ok && (state == "running" || state == "exited"));
+    KJ_REQUIRE(seen == (state == "running" ? 29u : 61u));
+    result.running = state == "running";
+    co_return result;
+  } catch (...) {
+    JSG_FAIL_REQUIRE(Error, "Container exec control failed.");
+  }
+}
+
+kj::Promise<void> ContainerClient::watchPrivateExec(kj::Own<kj::AsyncIoStream> connection,
+    int32_t pid,
+    kj::String startTicks,
+    kj::Own<kj::PromiseFulfiller<int32_t>> terminal) {
+  KJ_DEFER(if (terminal->isWaiting()) {
+    terminal->reject(KJ_EXCEPTION(FAILED, "Container exec control failed."));
+  });
+  auto result = co_await readPrivateExecFrame(*connection);
+  JSG_REQUIRE(!result.spawnFailed && !result.running && result.pid == pid &&
+          result.startTicks == startTicks,
+      Error, "Container exec control failed.");
+  auto code = KJ_ASSERT_NONNULL(result.exitCode);
+  terminal->fulfill(kj::mv(code));
+  auto drained = co_await readPrivateExecFrame(*connection);
+  JSG_REQUIRE(drained.drained, Error, "Container exec control failed.");
+  // EOF alone cannot prove that the helper delivered all descendants' output.
+  byte extra;
+  KJ_REQUIRE(co_await connection->tryRead(&extra, 1, 1) == 0, "Container exec control failed.");
+}
+
+kj::Promise<void> ContainerClient::cleanupPrivateExec(kj::String identity, kj::String key) {
+  co_await privateExecControl(identity, key, "signal", 9);
+}
+
 kj::Promise<void> ContainerClient::runSimpleExec(kj::ArrayPtr<const kj::String> cmd) {
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::Docker::ExecCreateRequest>();
 
   capnp::MallocMessageBuilder createMessage;
@@ -2109,6 +2462,7 @@ kj::Promise<void> ContainerClient::runSimpleExec(kj::ArrayPtr<const kj::String> 
   auto execId = kj::str(parsedCreate->getRoot<docker_api::Docker::ExecCreateResponse>().getId());
 
   capnp::JsonCodec startCodec;
+  if (outbound != kj::none) startCodec.setHasMode(capnp::HasMode::NON_DEFAULT);
   startCodec.handleByAnnotation<docker_api::Docker::ExecStartRequest>();
 
   capnp::MallocMessageBuilder startMessage;
@@ -2155,7 +2509,8 @@ kj::Promise<void> ContainerClient::stopContainer() {
 }
 
 kj::Promise<void> ContainerClient::killContainer(uint32_t signal) {
-  auto endpoint = kj::str("/containers/", containerName, "/kill?signal=", signalToString(signal));
+  JSG_REQUIRE(signal > 0 && signal <= 64, RangeError, "Invalid signal number.");
+  auto endpoint = kj::str("/containers/", containerName, "/kill?signal=", signal);
   auto response = co_await dockerApiRequest(
       network, kj::str(dockerPath), kj::HttpMethod::POST, kj::mv(endpoint));
   // statusCode 409 refers to "container is not running"
@@ -2178,6 +2533,7 @@ kj::Promise<void> ContainerClient::createSidecarContainer(
     uint16_t egressPort, kj::String networkCidr) {
   // Equivalent to: docker run --cap-add=NET_ADMIN -p <random-host>:39001 ...
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::Docker::ContainerCreateRequest>();
   capnp::MallocMessageBuilder message;
   auto jsonRoot = message.initRoot<docker_api::Docker::ContainerCreateRequest>();
@@ -2188,6 +2544,7 @@ kj::Promise<void> ContainerClient::createSidecarContainer(
   // determined by the number of flags we need to pass to proxy-everything
   uint32_t cmdSize =
       8;  // --http-egress-port <port> --http-ingress-address 0.0.0.0:<port> --docker-gateway-cidr <cidr> --dns-enabled --tls-intercept
+  if (outbound != kj::none) cmdSize += 2;
   if (!ipv6Enabled) cmdSize += 1;  // --disable-ipv6
 
   auto cmd = jsonRoot.initCmd(cmdSize);
@@ -2200,6 +2557,10 @@ kj::Promise<void> ContainerClient::createSidecarContainer(
   cmd.set(idx++, networkCidr);
   cmd.set(idx++, "--dns-enabled");
   cmd.set(idx++, "--tls-intercept");
+  if (outbound != kj::none) {
+    cmd.set(idx++, "--control-auth-file");
+    cmd.set(idx++, "/run/open-compute/control.json");
+  }
   if (!ipv6Enabled) {
     cmd.set(idx++, "--disable-ipv6");
   }
@@ -2254,6 +2615,7 @@ kj::Promise<void> ContainerClient::destroySidecarContainer() {
 
 kj::Promise<void> ContainerClient::createVolume(kj::StringPtr volumeName) {
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::Docker::VolumeCreateRequest>();
   capnp::MallocMessageBuilder message;
   auto req = message.initRoot<docker_api::Docker::VolumeCreateRequest>();
@@ -2309,6 +2671,7 @@ kj::Promise<void> ContainerClient::deleteImage(kj::String imageRef) {
 kj::Promise<kj::String> ContainerClient::createTempContainerWithVolume(
     kj::StringPtr volumeName, kj::StringPtr mountPath) {
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::Docker::ContainerCreateRequest>();
   capnp::MallocMessageBuilder message;
   auto jsonRoot = message.initRoot<docker_api::Docker::ContainerCreateRequest>();
@@ -2340,6 +2703,7 @@ kj::Promise<void> ContainerClient::cloneSnapshot(SnapshotRestoreMount& snapshot)
   });
 
   capnp::JsonCodec codec;
+  if (outbound != kj::none) codec.setHasMode(capnp::HasMode::NON_DEFAULT);
   codec.handleByAnnotation<docker_api::Docker::ContainerCreateRequest>();
   capnp::MallocMessageBuilder message;
   auto jsonRoot = message.initRoot<docker_api::Docker::ContainerCreateRequest>();
@@ -2448,6 +2812,7 @@ kj::Promise<void> ContainerClient::status(StatusContext context) {
     co_await ensureEgressListenerStarted();
     co_await updateSidecarEgressPort(sidecar.ingressHostPort, egressListenerPort);
     co_await readCACert();
+    co_await ensureReverseCallbacks();
   }
 
   context.getResults().setRunning(isRunning);
@@ -2519,26 +2884,26 @@ kj::Promise<void> ContainerClient::start(StartContext context) {
   kj::Maybe<kj::StringPtr> effectiveImage =
       imageName.map([](kj::String& image) -> kj::StringPtr { return image; });
   auto source = params.getSource();
-  switch (source.which()) {
-    case rpc::Container::StartParams::Source::IMAGE:
-      JSG_REQUIRE(
-          source.getImage().size() > 0, Error, "Container image reference cannot be empty.");
-      effectiveImage = source.getImage();
-      break;
-    case rpc::Container::StartParams::Source::CONTAINER_SNAPSHOT_ID: {
-      if (!source.hasContainerSnapshotId()) break;
+  if (outbound == kj::none) switch (source.which()) {
+      case rpc::Container::StartParams::Source::IMAGE:
+        JSG_REQUIRE(
+            source.getImage().size() > 0, Error, "Container image reference cannot be empty.");
+        effectiveImage = source.getImage();
+        break;
+      case rpc::Container::StartParams::Source::CONTAINER_SNAPSHOT_ID: {
+        if (!source.hasContainerSnapshotId()) break;
 
-      auto snapshotRef = source.getContainerSnapshotId();
-      JSG_REQUIRE(snapshotRef.size() > 0, Error, "Container snapshot ID cannot be empty.");
+        auto snapshotRef = source.getContainerSnapshotId();
+        JSG_REQUIRE(snapshotRef.size() > 0, Error, "Container snapshot ID cannot be empty.");
 
-      auto snapshotId = parseSnapshotId(snapshotRef);
-      snapshotImageRef = kj::str(CONTAINER_SNAPSHOT_IMAGE_PREFIX, snapshotId);
-      // Snapshot existence is validated before sidecar and directory-volume setup.
-      co_await inspectImageSize(snapshotImageRef);
-      effectiveImage = snapshotImageRef;
-      break;
+        auto snapshotId = parseSnapshotId(snapshotRef);
+        snapshotImageRef = kj::str(CONTAINER_SNAPSHOT_IMAGE_PREFIX, snapshotId);
+        // Snapshot existence is validated before sidecar and directory-volume setup.
+        co_await inspectImageSize(snapshotImageRef);
+        effectiveImage = snapshotImageRef;
+        break;
+      }
     }
-  }
 
   auto image = JSG_REQUIRE_NONNULL(
       effectiveImage, Error, "Container.start() requires an image or container snapshot.");
@@ -2561,7 +2926,7 @@ kj::Promise<void> ContainerClient::start(StartContext context) {
   });
 
   kj::Vector<SnapshotRestoreMount> restoreMounts;
-  if (params.hasDirectorySnapshots()) {
+  if (outbound == kj::none && params.hasDirectorySnapshots()) {
     auto snapshotList = params.getDirectorySnapshots();
     restoreMounts.reserve(snapshotList.size());
     for (auto i: kj::zeroTo(snapshotList.size())) {
@@ -2590,6 +2955,7 @@ kj::Promise<void> ContainerClient::start(StartContext context) {
 
   co_await ensureEgressListenerStarted();
   co_await ensureSidecarStarted();
+  co_await ensureReverseCallbacks();
 
   // Refresh the sidecar's egress configuration on every start(). This is required because:
   //   - `internetEnabled` may have changed since the sidecar was originally created.
@@ -2605,7 +2971,7 @@ kj::Promise<void> ContainerClient::start(StartContext context) {
   caCertInjected.store(false, std::memory_order_release);
   co_await createContainer(image, entrypoint, environment, restoreMounts.asPtr(), params);
 
-  for (auto& mapping: egressState->mappings) {
+  for (auto& mapping: egressState->data->mappings) {
     if (mapping.protocol == EgressProtocol::HTTPS) {
       co_await injectCACert();
       break;
@@ -2625,7 +2991,8 @@ kj::Promise<void> ContainerClient::monitor(MonitorContext context) {
   // If start() ran but failed (e.g. snapshot restore error), containerStarted
   // remains false. Reject immediately rather than hanging on Docker /wait for a
   // container that was never started.
-  JSG_REQUIRE(containerStarted.load(std::memory_order_acquire), Error, "Container failed to start");
+  JSG_REQUIRE(outbound != kj::none || containerStarted.load(std::memory_order_acquire), Error,
+      "Container failed to start");
 
   auto results = context.getResults();
 
@@ -2714,13 +3081,55 @@ kj::Promise<void> ContainerClient::exec(ExecContext context) {
     ptyRows = execParams.getPty().getRows();
   }
 
-  // A per-exec random token names the file in which the wrapper shell records the process's
-  // container-namespaced PID, so that kill() can signal it (see createExec / kill).
-  auto killToken = randomUUID(kj::none);
+  // Private helpers use an opaque socket identity; standalone Docker uses a PID-file token.
+  auto killToken = outbound != kj::none ? privateExecRandomHex() : randomUUID(kj::none);
   auto execId =
       co_await createExec(request.getCmd(), execParams, attachStdout, attachStderr, killToken);
   kj::Own<kj::AsyncIoStream> execConnection =
-      co_await startExec(kj::str(execId), pty, ptyCols, ptyRows);
+      co_await startExec(kj::str(execId), outbound == kj::none && pty, ptyCols, ptyRows);
+
+  kj::Maybe<kj::String> privateKey;
+  kj::Maybe<kj::ForkedPromise<int32_t>> terminal;
+  kj::Maybe<kj::Promise<void>> runCompletion;
+  kj::Maybe<PrivateExecResponse> privateStarted;
+  bool unpublished = true;
+  KJ_DEFER(if (unpublished && privateKey != kj::none) {
+    waitUntilTasks.add(timer
+            .timeoutAfter(10 * kj::SECONDS,
+                cleanupPrivateExec(kj::str(killToken), kj::str(KJ_ASSERT_NONNULL(privateKey))))
+            .catch_([](kj::Exception&&) {
+      KJ_LOG(WARNING, "Unpublished Container exec cleanup unconfirmed.");
+    }).attach(addRef()));
+  });
+  if (outbound != kj::none) {
+    privateKey = privateExecRandomHex();
+    co_await wrapCallbacks(timer.timeoutAfter(10 * kj::SECONDS,
+        bootstrapPrivateExec(*execConnection, kj::str(KJ_ASSERT_NONNULL(privateKey)),
+            privateExecStartJson(request.getCmd(), pty, ptyRows, ptyCols))));
+    auto run =
+        co_await executionCallbacks.wrap(egressState->data->callbacks.wrap(timer.timeoutAfter(
+            10 * kj::SECONDS, openPrivateExecRun(killToken, KJ_ASSERT_NONNULL(privateKey)))));
+    privateStarted = co_await executionCallbacks.wrap(egressState->data->callbacks.wrap(
+        timer.timeoutAfter(10 * kj::SECONDS, readPrivateExecFrame(*run))));
+    auto& started = KJ_ASSERT_NONNULL(privateStarted);
+    if (started.spawnFailed) {
+      byte extra;
+      auto amount = co_await timer.timeoutAfter(10 * kj::SECONDS, run->tryRead(&extra, 1, 1));
+      JSG_REQUIRE(amount == 0, Error, "Container exec control failed.");
+      unpublished = false;
+      JSG_FAIL_REQUIRE(Error, "Container exec process could not start.");
+    }
+    JSG_REQUIRE(started.running, Error, "Container exec control failed.");
+    auto completed = kj::newPromiseAndFulfiller<int32_t>();
+    terminal = completed.promise.fork();
+    // This task outlives JS handles and observes terminal state without output backpressure.
+    auto completion = wrapCallbacks(watchPrivateExec(kj::mv(run), started.pid,
+                                        kj::str(started.startTicks), kj::mv(completed.fulfiller)))
+                          .attach(addRef(), startHostActivity())
+                          .fork();
+    waitUntilTasks.add(completion.addBranch().catch_([](kj::Exception&&) {}));
+    runCompletion = completion.addBranch();
+  }
   kj::Maybe<capnp::ByteStream::Client> stdoutWriter = kj::none;
   if (request.hasStdoutWriter()) {
     stdoutWriter = request.getStdoutWriter();
@@ -2735,7 +3144,7 @@ kj::Promise<void> ContainerClient::exec(ExecContext context) {
   // before it has fully spawned the process (as startExec() returns before
   // even docker has spawned the process...)
   ExecInspectResponse inspect{.exitCode = 0, .running = false, .pid = 0};
-  for (auto attempt: kj::zeroTo(20)) {
+  for (auto attempt: kj::zeroTo(privateStarted == kj::none ? 20 : 0)) {
     inspect = co_await inspectExec(execId);
     if (inspect.pid != 0 || !inspect.running || attempt + 1 == 20) {
       break;
@@ -2745,10 +3154,15 @@ kj::Promise<void> ContainerClient::exec(ExecContext context) {
   }
 
   auto process = context.getResults().initProcess();
-  process.setPid(static_cast<int32_t>(inspect.pid));
-  process.setHandle(kj::heap<DockerProcessHandle>(*this, kj::mv(execId), kj::mv(killToken),
+  process.setPid(privateStarted.map([](auto& result) {
+    return result.pid;
+  }).orDefault(static_cast<int32_t>(inspect.pid)));
+  process.setHandle(kj::heap<DockerProcessHandle>(*this, kj::mv(execId), kj::str(killToken),
       kj::mv(execConnection), kj::mv(stdoutWriter), kj::mv(stderrWriter),
-      CombinedOutput(execParams.getCombinedOutput()), Pty(pty)));
+      CombinedOutput(execParams.getCombinedOutput()), Pty(pty), inspect.running || inspect.pid != 0,
+      kj::mv(terminal), privateKey.map([](auto& key) { return kj::str(key); }),
+      kj::mv(runCompletion)));
+  unpublished = false;
 }
 
 kj::Promise<void> ContainerClient::setInactivityTimeout(SetInactivityTimeoutContext context) {
@@ -2834,7 +3248,7 @@ kj::Promise<void> ContainerClient::snapshotDirectory(SnapshotDirectoryContext co
       "': ", putResponse.statusCode);
 
   volumeCommitted = true;
-  KJ_LOG(INFO, "created snapshot volume", volumeName, dir, tarSize);
+  if (outbound == kj::none) KJ_LOG(INFO, "created snapshot volume", volumeName, dir, tarSize);
 
   auto result = context.getResults().initSnapshot();
   result.setId(snapshotId);
@@ -2893,8 +3307,8 @@ kj::Promise<void> ContainerClient::listenTcp(ListenTcpContext context) {
   KJ_UNIMPLEMENTED("listenTcp not implemented for Docker containers - use port mapping instead");
 }
 
-void ContainerClient::upsertEgressMapping(EgressMapping mapping) {
-  for (auto& m: egressState->mappings) {
+void ContainerClient::EgressState::upsert(EgressMapping mapping) {
+  for (auto& m: data->mappings) {
     // If the mapping differs in port or protocol, we skip it as it's
     // not the same.
     if (m.port != mapping.port || m.protocol != mapping.protocol) {
@@ -2921,14 +3335,46 @@ void ContainerClient::upsertEgressMapping(EgressMapping mapping) {
     }
   }
 
-  egressState->mappings.add(kj::mv(mapping));
+  data->mappings.add(kj::mv(mapping));
+}
+
+ContainerClient::EgressMapping ContainerClient::prepareEgressMapping(ChannelTokenHandler& tokens,
+    EgressProtocol protocol,
+    kj::StringPtr hostPort,
+    kj::ArrayPtr<const byte> token) {
+  return prepareEgressMapping(protocol, hostPort,
+      tokens.decodeSubrequestChannelToken(
+          workerd::IoChannelFactory::ChannelTokenUsage::RPC, token));
+}
+
+ContainerClient::EgressMapping ContainerClient::prepareEgressMapping(EgressProtocol protocol,
+    kj::StringPtr hostPort,
+    kj::Own<IoChannelFactory::SubrequestChannel> channel) {
+  auto parsed = parseHostPort(hostPort);
+  auto port = parsed.port.orDefault(protocol == EgressProtocol::TCP ? 0
+          : protocol == EgressProtocol::HTTPS                       ? 443
+                                                                    : 80);
+  return EgressMapping{kj::mv(parsed.destination), port, protocol, kj::mv(channel)};
+}
+
+void ContainerClient::EgressState::registerMapping(EgressProtocol protocol,
+    kj::StringPtr hostPort,
+    kj::Own<IoChannelFactory::SubrequestChannel> channel) {
+  upsert(prepareEgressMapping(protocol, hostPort, kj::mv(channel)));
+}
+
+void ContainerClient::EgressState::registerMapping(ChannelTokenHandler& tokens,
+    EgressProtocol protocol,
+    kj::StringPtr hostPort,
+    kj::ArrayPtr<const byte> token) {
+  upsert(prepareEgressMapping(tokens, protocol, hostPort, token));
 }
 
 kj::Vector<kj::String> ContainerClient::getDnsAllowHostnames() const {
-  // result N can be at most size of egressState->mappings.
+  // result N can be at most size of egressState->data->mappings.
   kj::Vector<kj::String> result;
 
-  for (auto& mapping: egressState->mappings) {
+  for (auto& mapping: egressState->data->mappings) {
     KJ_SWITCH_ONEOF(mapping.destination) {
       KJ_CASE_ONEOF(_, kj::CidrRange) {
         result.add(kj::str("*"));
@@ -2967,7 +3413,7 @@ kj::Maybe<kj::Own<workerd::IoChannelFactory::SubrequestChannel>> ContainerClient
     normalizedHostname = normalizeHostname(hostnameValue);
   }
 
-  for (auto& mapping: egressState->mappings) {
+  for (auto& mapping: egressState->data->mappings) {
     // Mappings can differ in port, protocol and the cidr/hostname.
     // Users can specify things like google.com:7070, or 0.0.0.0:7070. On top of that,
     // they might want TLS interception (HTTPS) or raw TCP forwarding.
@@ -3044,6 +3490,52 @@ kj::Promise<void> ContainerClient::ensureSidecarStarted() {
   succeeded = true;
 }
 
+kj::Promise<kj::Own<kj::AsyncIoStream>> ContainerClient::connectReverseCallback() {
+  auto port = JSG_REQUIRE_NONNULL(sidecarIngressHostPort, Error, "Container sidecar unavailable.");
+  auto token =
+      kj::str(JSG_REQUIRE_NONNULL(controlToken, Error, "Container credentials unavailable."));
+  auto address = co_await network.parseAddress(kj::str("127.0.0.1:", port));
+  auto connection = co_await address->connect();
+  auto client = kj::newHttpClient(headerTable, *connection).attach(kj::mv(connection));
+  kj::HttpHeaders headers(headerTable);
+  headers.add(CONTAINER_CONTROL_HEADER, token);
+  auto request = client->connect("/open-compute/callback-channel", headers, {});
+  auto status = co_await request.status;
+  JSG_REQUIRE(status.statusCode == 200, Error, "Container callback channel rejected.");
+  co_return request.connection.attach(kj::mv(client));
+}
+
+kj::Promise<void> ContainerClient::serveReverseCallbacks(kj::Own<kj::AsyncIoStream> connection) {
+  for (;;) {
+    if (connection.get() != nullptr) {
+      waitUntilTasks.add(
+          wrapCallbacks(KJ_ASSERT_NONNULL(egressHttpServer)->listenHttp(kj::mv(connection)))
+              .catch_([](kj::Exception&&) {
+      }).attach(addRef()));
+    }
+    try {
+      auto sidecar = JSG_REQUIRE_NONNULL(
+          co_await inspectSidecar(), Error, "Container networking sidecar unavailable.");
+      sidecarIngressHostPort = sidecar.ingressHostPort;
+      // Admission is bounded by the sidecar's idle pool; active streams retain existing I/O budgets.
+      connection = co_await connectReverseCallback();
+      continue;
+    } catch (...) {
+      // Only the Broker can grant a current relay connection.
+    }
+    co_await timer.afterDelay(200 * kj::MILLISECONDS);
+  }
+}
+
+kj::Promise<void> ContainerClient::ensureReverseCallbacks() {
+  if (outbound == kj::none || reverseCallbackTask != kj::none) co_return;
+  auto connection = co_await timer.timeoutAfter(5 * kj::SECONDS, connectReverseCallback());
+  reverseCallbackTask =
+      wrapCallbacks(serveReverseCallbacks(kj::mv(connection))).eagerlyEvaluate([](kj::Exception&&) {
+    KJ_LOG(ERROR, "Container reverse callback channel ended.");
+  });
+}
+
 kj::Promise<void> ContainerClient::ensureEgressListenerStarted(uint16_t port) {
   if (egressListenerStarted.exchange(true, std::memory_order_acquire)) {
     co_return;
@@ -3061,112 +3553,54 @@ kj::Promise<void> ContainerClient::ensureEgressListenerStarted(uint16_t port) {
   succeeded = true;
 }
 
+kj::Promise<void> ContainerClient::applyEgressMapping(EgressMapping mapping) {
+  co_await ensureEgressListenerStarted();
+  if (containerStarted.load(std::memory_order_acquire)) {
+    if (mapping.protocol == EgressProtocol::HTTPS)
+      co_await injectCACert();
+    else
+      co_await ensureSidecarStarted();
+  }
+  egressState->upsert(kj::mv(mapping));
+  KJ_IF_SOME(port, sidecarIngressHostPort) {
+    co_await updateSidecarEgressConfig(port, egressListenerPort);
+  }
+}
+
+kj::Promise<void> ContainerClient::registerHostEgress(EgressProtocol protocol,
+    kj::StringPtr hostPort,
+    kj::Own<IoChannelFactory::SubrequestChannel> channel) {
+  auto [ready, done] = getRpcTurn();
+  co_await ready;
+  KJ_DEFER(done->fulfill());
+  co_await applyEgressMapping(prepareEgressMapping(protocol, hostPort, kj::mv(channel)));
+}
+
 kj::Promise<void> ContainerClient::setEgressHttp(SetEgressHttpContext context) {
   auto [ready, done] = getRpcTurn();
   co_await ready;
   KJ_DEFER(done->fulfill());
-
   auto params = context.getParams();
-  auto hostPortStr = kj::str(params.getHostPort());
-  auto tokenBytes = params.getChannelToken();
-
-  auto parsed = parseHostPort(hostPortStr);
-  uint16_t port = parsed.port.orDefault(80);
-
-  co_await ensureEgressListenerStarted();
-
-  if (containerStarted.load(std::memory_order_acquire)) {
-    // Only try to create and start a sidecar container
-    // if the user container is running.
-    co_await ensureSidecarStarted();
-  }
-
-  auto subrequestChannel = channelTokenHandler.decodeSubrequestChannelToken(
-      workerd::IoChannelFactory::ChannelTokenUsage::RPC, tokenBytes);
-
-  upsertEgressMapping(EgressMapping{
-    .destination = kj::mv(parsed.destination),
-    .port = port,
-    .protocol = EgressProtocol::HTTP,
-    .channel = kj::mv(subrequestChannel),
-  });
-
-  KJ_IF_SOME(ingressHostPort, sidecarIngressHostPort) {
-    co_await updateSidecarEgressConfig(ingressHostPort, egressListenerPort);
-  }
-
-  co_return;
+  co_await applyEgressMapping(prepareEgressMapping(
+      channelTokenHandler, EgressProtocol::HTTP, params.getHostPort(), params.getChannelToken()));
 }
 
 kj::Promise<void> ContainerClient::setEgressHttps(SetEgressHttpsContext context) {
   auto [ready, done] = getRpcTurn();
   co_await ready;
   KJ_DEFER(done->fulfill());
-
   auto params = context.getParams();
-  auto hostPortStr = kj::str(params.getHostPort());
-  auto tokenBytes = params.getChannelToken();
-
-  auto parsed = parseHostPort(hostPortStr);
-  uint16_t port = parsed.port.orDefault(443);
-
-  co_await ensureEgressListenerStarted();
-
-  if (containerStarted.load(std::memory_order_acquire)) {
-    co_await injectCACert();
-  }
-
-  auto subrequestChannel = channelTokenHandler.decodeSubrequestChannelToken(
-      workerd::IoChannelFactory::ChannelTokenUsage::RPC, tokenBytes);
-
-  upsertEgressMapping(EgressMapping{
-    .destination = kj::mv(parsed.destination),
-    .port = port,
-    .protocol = EgressProtocol::HTTPS,
-    .channel = kj::mv(subrequestChannel),
-  });
-
-  KJ_IF_SOME(ingressHostPort, sidecarIngressHostPort) {
-    co_await updateSidecarEgressConfig(ingressHostPort, egressListenerPort);
-  }
-
-  co_return;
+  co_await applyEgressMapping(prepareEgressMapping(
+      channelTokenHandler, EgressProtocol::HTTPS, params.getHostPort(), params.getChannelToken()));
 }
 
 kj::Promise<void> ContainerClient::setEgressTcp(SetEgressTcpContext context) {
   auto [ready, done] = getRpcTurn();
   co_await ready;
   KJ_DEFER(done->fulfill());
-
   auto params = context.getParams();
-  auto hostPortStr = kj::str(params.getHostPort());
-  auto tokenBytes = params.getChannelToken();
-
-  auto parsed = parseHostPort(hostPortStr);
-  // For TCP, default to port 0 (match all ports) when no port is specified.
-  uint16_t port = parsed.port.orDefault(0);
-
-  co_await ensureEgressListenerStarted();
-
-  if (containerStarted.load(std::memory_order_acquire)) {
-    co_await ensureSidecarStarted();
-  }
-
-  auto subrequestChannel = channelTokenHandler.decodeSubrequestChannelToken(
-      workerd::IoChannelFactory::ChannelTokenUsage::RPC, tokenBytes);
-
-  upsertEgressMapping(EgressMapping{
-    .destination = kj::mv(parsed.destination),
-    .port = port,
-    .protocol = EgressProtocol::TCP,
-    .channel = kj::mv(subrequestChannel),
-  });
-
-  KJ_IF_SOME(ingressHostPort, sidecarIngressHostPort) {
-    co_await updateSidecarEgressConfig(ingressHostPort, egressListenerPort);
-  }
-
-  co_return;
+  co_await applyEgressMapping(prepareEgressMapping(
+      channelTokenHandler, EgressProtocol::TCP, params.getHostPort(), params.getChannelToken()));
 }
 
 kj::Own<ContainerClient> ContainerClient::addRef() {

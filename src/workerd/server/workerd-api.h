@@ -255,6 +255,7 @@ class WorkerdApi final: public Worker::Api {
       }
     };
     struct UnsafeEval {};
+    struct QueueWireCodec {};
 
     struct ActorClass {
       uint channel;
@@ -274,6 +275,7 @@ class WorkerdApi final: public Worker::Api {
 
     struct WorkerLoader {
       uint channel;
+      bool factory = false;
 
       WorkerLoader clone() const {
         return *this;
@@ -282,6 +284,14 @@ class WorkerdApi final: public Worker::Api {
 
     struct WorkerdDebugPort {
       WorkerdDebugPort clone() const {
+        return *this;
+      }
+    };
+
+    struct HostExtensionFactory {
+      uint channel;
+
+      HostExtensionFactory clone() const {
         return *this;
       }
     };
@@ -304,10 +314,12 @@ class WorkerdApi final: public Worker::Api {
         AnalyticsEngine,
         Hyperdrive,
         UnsafeEval,
+        QueueWireCodec,
         MemoryCache,
         ActorClass,
         LoopbackActorClass,
         WorkerLoader,
+        HostExtensionFactory,
         WorkerdDebugPort>
         value;
 

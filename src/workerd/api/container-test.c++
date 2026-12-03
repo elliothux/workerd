@@ -233,6 +233,51 @@ class MockExecContainerServer final: public rpc::Container::Server {
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> resizeFulfiller;
 };
 
+class OutputExecContainerServer final: public rpc::Container::Server,
+                                       private kj::TaskSet::ErrorHandler {
+ public:
+  OutputExecContainerServer(
+      capnp::ByteStreamFactory& factory, ExecObservations& observations, uint abortedStream)
+      : factory(factory),
+        observations(observations),
+        abortedStream(abortedStream),
+        tasks(*this) {}
+
+  kj::Promise<void> monitor(MonitorContext) override {
+    return kj::NEVER_DONE;
+  }
+
+  kj::Promise<void> exec(ExecContext context) override {
+    auto params = context.getParams();
+    tasks.add(deliver(factory.capnpToKjExplicitEnd(params.getStdoutWriter()), "stdout", 1));
+    tasks.add(deliver(factory.capnpToKjExplicitEnd(params.getStderrWriter()), "stderr", 2));
+    auto process = context.getResults().initProcess();
+    process.setPid(4321);
+    process.setHandle(kj::heap<MockExecProcessHandle>(factory, observations, kj::none));
+    return kj::READY_NOW;
+  }
+
+ private:
+  capnp::ByteStreamFactory& factory;
+  ExecObservations& observations;
+  uint abortedStream;
+  kj::TaskSet tasks;
+
+  kj::Promise<void> deliver(
+      kj::Own<capnp::ExplicitEndOutputStream> output, kj::StringPtr text, uint stream) {
+    co_await output->write(text.asBytes());
+    if (abortedStream == stream) {
+      output->abortWrite(KJ_EXCEPTION(DISCONNECTED, "Injected output delivery failure"));
+    } else {
+      co_await output->end();
+    }
+  }
+
+  void taskFailed(kj::Exception&& exception) override {
+    kj::throwFatalException(kj::mv(exception));
+  }
+};
+
 struct CapturedDirectorySnapshot {
   bool hasSnapshotId = false;
   kj::String snapshotId;
@@ -292,6 +337,8 @@ void setUpPortPooling(jsg::Lock& js, Container& container, PortPooling pooling) 
 
 enum class ResponseMode {
   KEEP_ALIVE,
+  HTTP10_DEFAULT_CLOSE,
+  HTTP10_KEEP_ALIVE,
   CLOSE_AFTER_RESPONSE,
   CLOSE_DELIMITED,
   CONNECTION_CLOSE,
@@ -440,6 +487,14 @@ class TestPort final: public rpc::Container::Port::Server, private kj::TaskSet::
       switch (mode) {
         case ResponseMode::KEEP_ALIVE:
           co_await down->write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"_kjb);
+          break;
+        case ResponseMode::HTTP10_DEFAULT_CLOSE:
+          // Keep EOF pending so the client must honor HTTP/1.0 without waiting for closure.
+          co_await down->write("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nOK"_kjb);
+          break;
+        case ResponseMode::HTTP10_KEEP_ALIVE:
+          co_await down->write(
+              "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nOK"_kjb);
           break;
         case ResponseMode::CLOSE_AFTER_RESPONSE:
           co_await down->write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"_kjb);
@@ -968,6 +1023,179 @@ KJ_TEST("Container::start requires mountPoint when no snapshot is given") {
   KJ_EXPECT(captured.size() == 0);
 }
 
+class DeferredExecOutputHandle final: public rpc::Container::ProcessHandle::Server {
+ public:
+  DeferredExecOutputHandle(capnp::ByteStreamFactory& factory,
+      capnp::ByteStream::Client stdoutWriter,
+      capnp::ByteStream::Client stderrWriter,
+      kj::Promise<void> gate,
+      bool& waited,
+      bool& destroyed)
+      : factory(factory),
+        waited(waited),
+        destroyed(destroyed),
+        output(deliver(kj::mv(gate),
+            factory.capnpToKjExplicitEnd(stdoutWriter),
+            factory.capnpToKjExplicitEnd(stderrWriter))
+                .eagerlyEvaluate(nullptr)) {}
+
+  ~DeferredExecOutputHandle() noexcept(false) {
+    destroyed = true;
+  }
+
+  kj::Promise<void> wait(WaitContext context) override {
+    waited = true;
+    context.getResults().setExitCode(0);
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> stdinWriter(StdinWriterContext context) override {
+    context.getResults().setWriter(
+        factory.kjToCapnp(capnp::ExplicitEndOutputStream::wrap(newNullOutputStream(), []() {})));
+    return kj::READY_NOW;
+  }
+
+ private:
+  capnp::ByteStreamFactory& factory;
+  bool& waited;
+  bool& destroyed;
+  kj::Promise<void> output;
+
+  static kj::Promise<void> deliver(kj::Promise<void> gate,
+      kj::Own<capnp::ExplicitEndOutputStream> stdoutWriter,
+      kj::Own<capnp::ExplicitEndOutputStream> stderrWriter) {
+    co_await gate;
+    co_await stdoutWriter->write("late-stdout"_kj.asBytes());
+    co_await stdoutWriter->end();
+    co_await stderrWriter->write("late-stderr"_kj.asBytes());
+    co_await stderrWriter->end();
+  }
+};
+
+class DeferredExecOutputContainer final: public rpc::Container::Server {
+ public:
+  DeferredExecOutputContainer(
+      capnp::ByteStreamFactory& factory, kj::Promise<void> gate, bool& waited, bool& destroyed)
+      : factory(factory),
+        gate(kj::mv(gate)),
+        waited(waited),
+        destroyed(destroyed) {}
+
+  kj::Promise<void> monitor(MonitorContext) override {
+    return kj::NEVER_DONE;
+  }
+
+  kj::Promise<void> exec(ExecContext context) override {
+    auto request = context.getParams();
+    auto process = context.getResults().initProcess();
+    process.setPid(4321);
+    process.setHandle(kj::heap<DeferredExecOutputHandle>(factory, request.getStdoutWriter(),
+        request.getStderrWriter(), kj::mv(gate), waited, destroyed));
+    return kj::READY_NOW;
+  }
+
+ private:
+  capnp::ByteStreamFactory& factory;
+  kj::Promise<void> gate;
+  bool& waited;
+  bool& destroyed;
+};
+
+KJ_TEST("Container::exec output retains its process handle until delayed streams drain") {
+  bool waited = false;
+  bool destroyed = false;
+  TestFixture fixture(TestFixture::SetupParams{
+    .actorId = Worker::Actor::Id(kj::str("exec-output-owner")),
+    .useRealTimers = false,
+  });
+  auto context = fixture.newIoContext();
+  auto request = fixture.newIncomingRequest(*context);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  kj::Maybe<jsg::Promise<jsg::Ref<ExecOutput>>> pending;
+
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto container = kj::rc<Container>(
+        rpc::Container::Client(kj::heap<DeferredExecOutputContainer>(
+            env.context.getByteStreamFactory(), kj::mv(gate.promise), waited, destroyed)),
+        true);
+    pending.emplace(container->exec(env.js, kj::arr(kj::str("/command")), kj::none)
+            .then(env.js,
+                [](jsg::Lock& js, jsg::Ref<ExecProcess> process) { return process->output(js); }));
+  });
+  fixture.pollEventLoop();
+  KJ_REQUIRE(waited, "Exec wait was not reached before delayed output");
+  fixture.enterContext(
+      *request, [](const TestFixture::Environment& env) { env.isolate->LowMemoryNotification(); });
+  fixture.pollEventLoop();
+  KJ_EXPECT(!destroyed, "Exec handle ended before output drained");
+  if (gate.fulfiller->isWaiting()) gate.fulfiller->fulfill();
+
+  kj::Maybe<kj::Promise<void>> observed;
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    observed.emplace(env.context.awaitJs(env.js,
+        kj::mv(KJ_ASSERT_NONNULL(pending))
+            .then(env.js, [](jsg::Lock& js, jsg::Ref<ExecOutput> result) {
+      KJ_EXPECT(result->getExitCode() == 0);
+      KJ_EXPECT(result->getStdout(js).asArrayPtr() == "late-stdout"_kj.asBytes());
+      KJ_EXPECT(result->getStderr(js).asArrayPtr() == "late-stderr"_kj.asBytes());
+    })));
+    pending = kj::none;
+  });
+  KJ_ASSERT_NONNULL(observed).wait(fixture.getWaitScope());
+  fixture.enterContext(
+      *request, [](const TestFixture::Environment& env) { env.isolate->LowMemoryNotification(); });
+  fixture.pollEventLoop();
+  KJ_EXPECT(destroyed, "Exec handle was retained after output completed");
+  fixture.drainAndDestroy(kj::mv(request));
+}
+
+KJ_TEST("Container::exec output rejects an unclean stream while retaining its trusted exitCode") {
+  for (uint abortedStream: {0u, 1u, 2u}) {
+    auto fixture = makeFixture();
+    ExecObservations observations;
+    fixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
+      auto container =
+          kj::rc<Container>(rpc::Container::Client(kj::heap<OutputExecContainerServer>(
+                                env.context.getByteStreamFactory(), observations, abortedStream)),
+              true);
+      auto result =
+          container->exec(env.js, kj::arr(kj::str("/command")), kj::none)
+              .then(env.js, [abortedStream](jsg::Lock& js, jsg::Ref<ExecProcess> process) {
+        auto& handler = KJ_REQUIRE_NONNULL(js.tryGetTypeHandler<jsg::Ref<ExecProcess>>());
+        auto object = KJ_REQUIRE_NONNULL(
+            jsg::JsValue(handler.wrap(js, process.addRef())).tryCast<jsg::JsObject>());
+        return js.toPromise(object.get(js, "exitCode"))
+            .then(js,
+                [process = kj::mv(process), abortedStream](
+                    jsg::Lock& js, jsg::Value value) mutable {
+          KJ_EXPECT(jsg::JsValue(value.getHandle(js)).strictEquals(js.num(0)));
+          auto output = process->output(js).then(
+              js, [abortedStream](jsg::Lock& js, jsg::Ref<ExecOutput> result) {
+            KJ_EXPECT(abortedStream == 0);
+            KJ_EXPECT(result->getExitCode() == 0);
+            KJ_EXPECT(result->getStdout(js).asArrayPtr() == "stdout"_kj.asBytes());
+            KJ_EXPECT(result->getStderr(js).asArrayPtr() == "stderr"_kj.asBytes());
+          }, [abortedStream](jsg::Lock& js, jsg::Value error) {
+            KJ_EXPECT(abortedStream != 0);
+            KJ_EXPECT(jsg::JsValue(error.getHandle(js)).toString(js) ==
+                "Error: Container exec output was interrupted.");
+          });
+          return output.then(js, [process = kj::mv(process)](jsg::Lock& js) mutable {
+            auto& handler = KJ_REQUIRE_NONNULL(js.tryGetTypeHandler<jsg::Ref<ExecProcess>>());
+            auto object = KJ_REQUIRE_NONNULL(
+                jsg::JsValue(handler.wrap(js, process.addRef())).tryCast<jsg::JsObject>());
+            return js.toPromise(object.get(js, "exitCode"))
+                .then(js, [](jsg::Lock& js, jsg::Value value) {
+              KJ_EXPECT(jsg::JsValue(value.getHandle(js)).strictEquals(js.num(0)));
+            });
+          });
+        });
+      });
+      return env.context.awaitJs(env.js, kj::mv(result)).attach(kj::mv(container));
+    });
+  }
+}
+
 KJ_TEST("Container::exec forwards pty options and resize() sends a resize RPC") {
   ExecObservations observations;
   auto fixture = makeFixture();
@@ -1235,6 +1463,14 @@ KJ_TEST("Container::exec process outlives the IoContext its abort action was reg
 
 KJ_TEST("Container reuses a healthy HTTP tunnel") {
   runTunnelTest(ResponseMode::KEEP_ALIVE, 1);
+}
+
+KJ_TEST("Container does not reuse HTTP/1.0 tunnels without explicit persistence") {
+  runTunnelTest(ResponseMode::HTTP10_DEFAULT_CLOSE, 2);
+}
+
+KJ_TEST("Container reuses an explicitly persistent HTTP/1.0 tunnel") {
+  runTunnelTest(ResponseMode::HTTP10_KEEP_ALIVE, 1);
 }
 
 KJ_TEST("Container discards a tunnel closed after a complete response") {

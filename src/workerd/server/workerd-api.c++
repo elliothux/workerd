@@ -733,6 +733,9 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
     KJ_CASE_ONEOF(unsafe, Global::UnsafeEval) {
       value = lock.wrap(context, lock.alloc<api::UnsafeEval>());
     }
+    KJ_CASE_ONEOF(_, Global::QueueWireCodec) {
+      value = lock.wrap(context, lock.alloc<api::QueueWireCodec>());
+    }
 
     KJ_CASE_ONEOF(actorClass, Global::ActorClass) {
       value = lock.wrap(context, lock.alloc<api::DurableObjectClass>(actorClass.channel));
@@ -743,9 +746,17 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
     }
 
     KJ_CASE_ONEOF(workerLoader, Global::WorkerLoader) {
-      value = lock.wrap(context,
-          lock.alloc<api::WorkerLoader>(
-              workerLoader.channel, CompatibilityDateValidation::CODE_VERSION));
+      if (workerLoader.factory) {
+        value = lock.wrap(context, lock.alloc<api::WorkerLoaderFactory>(workerLoader.channel));
+      } else {
+        value = lock.wrap(context,
+            lock.alloc<api::WorkerLoader>(
+                workerLoader.channel, CompatibilityDateValidation::CODE_VERSION, true));
+      }
+    }
+
+    KJ_CASE_ONEOF(factory, Global::HostExtensionFactory) {
+      value = lock.wrap(context, lock.alloc<api::HostExtensionFactory>(factory.channel));
     }
 
     KJ_CASE_ONEOF(_, Global::WorkerdDebugPort) {
@@ -843,6 +854,9 @@ WorkerdApi::Global WorkerdApi::Global::clone() const {
     KJ_CASE_ONEOF(unsafe, Global::UnsafeEval) {
       result.value = Global::UnsafeEval{};
     }
+    KJ_CASE_ONEOF(_, Global::QueueWireCodec) {
+      result.value = Global::QueueWireCodec{};
+    }
 
     KJ_CASE_ONEOF(actorClass, Global::ActorClass) {
       result.value = actorClass.clone();
@@ -852,6 +866,9 @@ WorkerdApi::Global WorkerdApi::Global::clone() const {
     }
     KJ_CASE_ONEOF(workerLoader, Global::WorkerLoader) {
       result.value = workerLoader.clone();
+    }
+    KJ_CASE_ONEOF(factory, Global::HostExtensionFactory) {
+      result.value = factory.clone();
     }
     KJ_CASE_ONEOF(workerdDebugPort, Global::WorkerdDebugPort) {
       result.value = workerdDebugPort.clone();

@@ -23,6 +23,7 @@ struct Process;
 ::rust::Slice<const uint8_t> release_version();
 bool perfetto_supported();
 bool fuzzilli_supported();
+::rust::String compatibility_catalog();
 ::rust::String pyodide_lock();
 
 int32_t run_serve(const CommonOptions& common,

@@ -67,6 +67,7 @@ pub mod ffi {
         socket_addr_overrides: Vec<Override>,
         socket_fd_overrides: Vec<SocketFd>,
         control_fd: KjMaybe<u32>,
+        host_extension_fd: KjMaybe<u32>,
         debug_port: KjMaybe<String>,
     }
 
@@ -100,6 +101,8 @@ pub mod ffi {
         fn release_version() -> &'static [u8];
         fn perfetto_supported() -> bool;
         fn fuzzilli_supported() -> bool;
+        /// The deterministic compatibility catalog compiled into this binary.
+        fn compatibility_catalog() -> Result<String>;
         /// The package lock file of the current Pyodide release.
         fn pyodide_lock() -> Result<String>;
 

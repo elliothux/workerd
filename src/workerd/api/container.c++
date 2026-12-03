@@ -10,6 +10,7 @@
 #include <workerd/api/system-streams.h>
 #include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
+#include <workerd/util/stream-utils.h>
 
 #include <capnp/compat/byte-stream.h>
 #include <kj/filesystem.h>
@@ -105,9 +106,14 @@ void requireValidLabels(const jsg::Dict<kj::String>& labels) {
   }
 }
 
-capnp::ByteStream::Client makeExecPipe(
-    capnp::ByteStreamFactory& factory, kj::Own<kj::AsyncOutputStream> output) {
-  return factory.kjToCapnp(capnp::ExplicitEndOutputStream::wrap(kj::mv(output), []() {}));
+capnp::ByteStream::Client makeExecPipe(capnp::ByteStreamFactory& factory, kj::OneWayPipe& pipe) {
+  auto input = newNeuterableInputStream(*pipe.in);
+  auto output = capnp::ExplicitEndOutputStream::wrap(
+      kj::mv(pipe.out), [input = kj::addRef(*input)]() mutable {
+    input->neuter(JSG_KJ_EXCEPTION(DISCONNECTED, Error, "Container exec output was interrupted."));
+  });
+  pipe.in = input.attachToThisReference(kj::mv(pipe.in));
+  return factory.kjToCapnp(kj::mv(output));
 }
 
 }  // namespace
@@ -245,10 +251,11 @@ jsg::Promise<jsg::Ref<ExecOutput>> ExecProcess::output(jsg::Lock& js) {
 
   auto exitCodePromise = getExitCodeForOutput(js);
 
-  return stdoutPromise.then(js,
-      [stderrPromise = kj::mv(stderrPromise), exitCodePromise = kj::mv(exitCodePromise)](
-          jsg::Lock& js,
-          kj::Array<kj::byte> stdoutBytes) mutable -> jsg::Promise<jsg::Ref<ExecOutput>> {
+  return stdoutPromise
+      .then(js,
+          [stderrPromise = kj::mv(stderrPromise), exitCodePromise = kj::mv(exitCodePromise)](
+              jsg::Lock& js,
+              kj::Array<kj::byte> stdoutBytes) mutable -> jsg::Promise<jsg::Ref<ExecOutput>> {
     return stderrPromise.then(js,
         [stdoutBytes = kj::mv(stdoutBytes), exitCodePromise = kj::mv(exitCodePromise)](
             jsg::Lock& js,
@@ -259,6 +266,10 @@ jsg::Promise<jsg::Ref<ExecOutput>> ExecProcess::output(jsg::Lock& js) {
         return js.alloc<ExecOutput>(kj::mv(stdoutBytes), kj::mv(stderrBytes), exitCode);
       });
     });
+  }).then(js, [self = JSG_THIS](jsg::Lock&, jsg::Ref<ExecOutput> result) {
+    // The pending collectors retain the process handle until both streams reach EOF.
+    static_cast<void>(self);
+    return kj::mv(result);
   });
 }
 
@@ -297,9 +308,15 @@ void ExecProcess::resize(jsg::Lock& js, int cols, int rows) {
 // =======================================================================================
 // Basic lifecycle methods
 
-Container::Container(rpc::Container::Client rpcClient, bool running, jsg::Dict<kj::String> images)
+Container::Container(rpc::Container::Client rpcClient,
+    bool running,
+    jsg::Dict<kj::String> images,
+    kj::Maybe<kj::Own<IoChannelFactory::HostContainerEgressRegistrar>> registrar)
     : rpcClient(IoContext::current().addObject(kj::heap(kj::mv(rpcClient)))),
       images(kj::mv(images)) {
+  KJ_IF_SOME(value, registrar) {
+    hostEgressRegistrar = IoContext::current().addObject(kj::mv(value));
+  }
   if (running) startMonitor();
 }
 
@@ -314,6 +331,11 @@ Container::Monitor::Monitor(kj::ForkedPromise<int32_t> promise, uint64_t generat
       promise(kj::mv(promise)),
       stopped(observe(this->promise, running).fork()),
       background(stopped.addBranch().eagerlyEvaluate(nullptr)) {}
+
+void Container::hostStarted() {
+  if (!getRunning()) resetMonitor();
+  // Monitor::background observes running state without registering tenant background work.
+}
 
 bool Container::getRunning() {
   KJ_IF_SOME(monitor, currentMonitor) {
@@ -466,7 +488,10 @@ void Container::start(jsg::Lock& js, jsg::Optional<StartupOptions> maybeOptions)
 
   IoContext::current().addTask(req.sendIgnoringResult());
 
-  // We reset the monitor state as we are re-creating the container here.
+  resetMonitor();
+}
+
+void Container::resetMonitor() {
   destroyReason = kj::none;
   currentMonitor = kj::none;
   startMonitor();
@@ -600,6 +625,8 @@ jsg::Promise<Container::Snapshot> Container::snapshotContainer(
 jsg::Promise<void> Container::setInactivityTimeout(jsg::Lock& js, int64_t durationMs) {
   JSG_REQUIRE(
       durationMs > 0, TypeError, "setInactivityTimeout() cannot be called with a durationMs <= 0");
+  JSG_REQUIRE(
+      durationMs <= 6 * 60 * 60 * 1000, Error, "setInactivityTimeout() cannot exceed 6 hours");
 
   auto req = rpcClient->setInactivityTimeoutRequest();
 
@@ -611,6 +638,9 @@ jsg::Promise<void> Container::interceptOutboundHttp(
     jsg::Lock& js, kj::String addr, jsg::Ref<Fetcher> binding) {
   auto& ioctx = IoContext::current();
   auto channel = binding->getSubrequestChannel(ioctx);
+  KJ_IF_SOME(registrar, hostEgressRegistrar) {
+    return ioctx.awaitIo(js, registrar->registerEgress(8, kj::mv(addr), kj::mv(channel)));
+  }
   return ioctx.awaitIo(js, interceptOutboundHttpImpl(*rpcClient, kj::mv(addr), kj::mv(channel)));
 }
 
@@ -631,6 +661,11 @@ kj::Promise<void> Container::interceptOutboundHttpImpl(rpc::Container::Client rp
 jsg::Promise<void> Container::interceptAllOutboundHttp(jsg::Lock& js, jsg::Ref<Fetcher> binding) {
   auto& ioctx = IoContext::current();
   auto channel = binding->getSubrequestChannel(ioctx);
+  KJ_IF_SOME(registrar, hostEgressRegistrar) {
+    auto ipv4 = registrar->registerEgress(8, kj::str("0.0.0.0/0"), kj::addRef(*channel));
+    auto ipv6 = registrar->registerEgress(8, kj::str("::/0"), kj::mv(channel));
+    return ioctx.awaitIo(js, kj::joinPromisesFailFast(kj::arr(kj::mv(ipv4), kj::mv(ipv6))));
+  }
   return ioctx.awaitIo(js, interceptAllOutboundHttpImpl(*rpcClient, kj::mv(channel)));
 }
 
@@ -656,6 +691,9 @@ jsg::Promise<void> Container::interceptOutboundHttps(
     jsg::Lock& js, kj::String addr, jsg::Ref<Fetcher> binding) {
   auto& ioctx = IoContext::current();
   auto channel = binding->getSubrequestChannel(ioctx);
+  KJ_IF_SOME(registrar, hostEgressRegistrar) {
+    return ioctx.awaitIo(js, registrar->registerEgress(9, kj::mv(addr), kj::mv(channel)));
+  }
   return ioctx.awaitIo(js, interceptOutboundHttpsImpl(*rpcClient, kj::mv(addr), kj::mv(channel)));
 }
 
@@ -739,14 +777,14 @@ jsg::Promise<jsg::Ref<ExecProcess>> Container::exec(
   kj::Maybe<kj::Own<kj::AsyncInputStream>> stdoutInput;
   if (stdoutMode == "pipe") {
     auto pipe = kj::newOneWayPipe();
-    req.setStdoutWriter(makeExecPipe(byteStreamFactory, kj::mv(pipe.out)));
+    req.setStdoutWriter(makeExecPipe(byteStreamFactory, pipe));
     stdoutInput = kj::mv(pipe.in);
   }
 
   kj::Maybe<kj::Own<kj::AsyncInputStream>> stderrInput;
   if (!combinedOutput && stderrMode == "pipe") {
     auto pipe = kj::newOneWayPipe();
-    req.setStderrWriter(makeExecPipe(byteStreamFactory, kj::mv(pipe.out)));
+    req.setStderrWriter(makeExecPipe(byteStreamFactory, pipe));
     stderrInput = kj::mv(pipe.in);
   }
 
@@ -793,7 +831,7 @@ jsg::Promise<jsg::Ref<ExecProcess>> Container::exec(
           [&ioContext, &byteStreamFactory, options = kj::mv(options), ptyEnabled,
               stdoutInput = kj::mv(stdoutInput), stderrInput = kj::mv(stderrInput)](
               jsg::Lock& js, capnp::Response<rpc::Container::ExecResults> results) mutable
-          -> jsg::Ref<ExecProcess> {
+              -> jsg::Ref<ExecProcess> {
     auto process = results.getProcess();
     auto handle = process.getHandle();
     auto pid = process.getPid();
@@ -860,6 +898,9 @@ jsg::Promise<void> Container::interceptOutboundTcp(
     jsg::Lock& js, kj::String addr, jsg::Ref<Fetcher> binding) {
   auto& ioctx = IoContext::current();
   auto channel = binding->getSubrequestChannel(ioctx);
+  KJ_IF_SOME(registrar, hostEgressRegistrar) {
+    return ioctx.awaitIo(js, registrar->registerEgress(13, kj::mv(addr), kj::mv(channel)));
+  }
   return ioctx.awaitIo(js, interceptOutboundTcpImpl(*rpcClient, kj::mv(addr), kj::mv(channel)));
 }
 

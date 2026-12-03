@@ -276,6 +276,125 @@ export let passEnvCaps = {
   },
 };
 
+export let privateEnvIsNotImportable = {
+  async test(ctrl, env, ctx) {
+    const publicLoader = env.loaderFactory.get('public-private-env-test');
+    assert.strictEqual(env.loaderFactory.hostPolicyVersion, 1);
+    assert.throws(
+      () =>
+        publicLoader.load({
+          compatibilityDate: '2025-01-01',
+          mainModule: 'foo.js',
+          modules: {
+            'foo.js':
+              'export default { fetch() { return new Response("ok"); } };',
+          },
+          openComputePrivateEnv: { secret: 'forbidden' },
+        }),
+      /host-issued WorkerLoader grant/
+    );
+    assert.throws(
+      () =>
+        env.loader.load({
+          compatibilityDate: '2025-01-01',
+          mainModule: 'unflagged.js',
+          modules: { 'unflagged.js': 'export default {};' },
+          openComputePrivateEnv: { secret: 'private' },
+        }),
+      /configured host policy/
+    );
+    let worker = env.loader.get('privateEnvIsNotImportable', () => ({
+      compatibilityDate: '2025-01-01',
+      mainModule: 'foo.js',
+      modules: {
+        'foo.js': `
+          import { env as importedEnv } from 'cloudflare:workers';
+          const topLevelSecret = importedEnv.secret;
+          export default {
+            async fetch(req, handlerEnv) {
+              return new Response(JSON.stringify({
+                handlerSecret: handlerEnv.secret,
+                visible: importedEnv.visible,
+                topLevelSecret: topLevelSecret === undefined,
+                requestSecret: importedEnv.secret === undefined,
+                handlerVisible: handlerEnv.visible,
+              }));
+            },
+          };
+        `,
+      },
+      env: { visible: 'public' },
+      openComputeHostPolicy: true,
+      openComputePrivateEnv: {
+        secret: ctx.exports.GreeterLoopback({ props: { greeting: 'Hello' } }),
+      },
+    }));
+    let resp = await worker.getEntrypoint().fetch('https://example.com');
+    assert.deepStrictEqual(await resp.json(), {
+      greeting: 'Hello, Alice!',
+      visible: 'public',
+      topLevelSecret: true,
+      requestSecret: true,
+      handlerVisible: 'public',
+    });
+    worker = env.loader.get('privateEnvWithImportableEnvDisabled', () => ({
+      compatibilityDate: '2025-01-01',
+      compatibilityFlags: [
+        'disallow_importable_env',
+        'nodejs_compat',
+        'nodejs_compat_populate_process_env',
+      ],
+      mainModule: 'disabled.js',
+      modules: {
+        'disabled.js': `
+          import process from 'node:process';
+          export default {
+            fetch(req, handlerEnv) {
+              return new Response(JSON.stringify({
+                handlerVisible: handlerEnv.visible,
+                handlerSecret: handlerEnv.secret,
+                processVisible: process.env.visible,
+                processSecret: process.env.secret,
+              }));
+            },
+          };
+        `,
+      },
+      env: { visible: 'public' },
+      openComputeHostPolicy: true,
+      openComputePrivateEnv: { secret: 'private' },
+    }));
+    resp = await worker.getEntrypoint().fetch('https://example.com');
+    assert.deepStrictEqual(await resp.json(), {
+      handlerVisible: 'public',
+    });
+  },
+};
+
+export let privateLoaderGrantSurvivesTransfer = {
+  async test(ctrl, env) {
+    const privilegedLoader = env.loaderFactory.getPrivate(
+      'transferred-private-loader'
+    );
+    const parent = env.loader.load({
+      compatibilityDate: '2025-01-01',
+      mainModule: 'parent.js',
+      modules: {
+        'parent.js': `export default {
+          fetch(req, handlerEnv) {
+            if (handlerEnv.privilegedLoader !== undefined) throw new Error('private Loader exposed');
+            return new Response('parent');
+          },
+        };`,
+      },
+      openComputeHostPolicy: true,
+      openComputePrivateEnv: { privilegedLoader },
+    });
+    const response = await parent.getEntrypoint().fetch('https://example.com');
+    assert.strictEqual(await response.text(), 'granted');
+  },
+};
+
 export let testOutbound = {
   async fetch(req, env, ctx) {
     return new Response('hello from testOutbound');

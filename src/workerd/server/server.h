@@ -69,6 +69,8 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   void enableControl(uint fd) {
     controlOverride = kj::heap<kj::FdOutputStream>(fd);
   }
+  void enableHostExtensionBroker(
+      kj::Own<kj::AsyncCapabilityStream> stream, kj::LowLevelAsyncIoProvider& lowLevelProvider);
   void enableDebugPort(kj::String addr) {
     debugPortOverride = kj::mv(addr);
   }
@@ -200,6 +202,9 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   // General context needed to construct workers. Initialized early in run().
   kj::Own<GlobalContext> globalContext;
 
+  // Config-owned modules share the config lifetime, as do configured WorkerServices' readers.
+  capnp::List<config::Extension>::Reader extensions;
+
   class Service;
   kj::Own<Service> invalidConfigServiceSingleton;
 
@@ -210,6 +215,10 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   // This needs to be populated in advance of constructing any services, in order to be able to
   // correctly construct dependent services.
   kj::HashMap<kj::String, kj::HashMap<kj::String, ActorConfig>> actorConfigs;
+
+  class HostExtensionBroker;
+  class HostExtensionSession;
+  kj::Maybe<kj::Own<HostExtensionBroker>> hostExtensionBroker;
 
   kj::HashMap<kj::String, kj::Own<Service>> services;
 

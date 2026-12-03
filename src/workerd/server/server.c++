@@ -6,6 +6,7 @@
 
 #include "alarm-scheduler.h"
 #include "container-client.h"
+#include "host-container.h"
 #include "pyodide.h"
 #include "workerd-api.h"
 
@@ -23,6 +24,7 @@
 #include <workerd/io/compatibility-date.h>
 #include <workerd/io/container.capnp.h>
 #include <workerd/io/features.h>
+#include <workerd/io/host-extension.capnp.h>
 #include <workerd/io/io-context.h>
 #include <workerd/io/legacy-hibernation-manager.h>
 #include <workerd/io/limit-enforcer.h>
@@ -35,6 +37,8 @@
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/facet-tree-index.h>
 #include <workerd/server/fallback-service.h>
+#include <workerd/server/standalone-isolate-limits.h>
+#include <workerd/server/standalone-resource-limits.h>
 #include <workerd/util/exception.h>
 #include <workerd/util/http-util.h>
 #include <workerd/util/mimetype.h>
@@ -255,6 +259,8 @@ Server::Server(kj::Filesystem& fs,
       tasks(*this) {}
 
 struct Server::GlobalContext {
+  // Services and background I/O borrow this table until Server teardown.
+  kj::Own<kj::HttpHeaderTable> ownHeaderTable;
   jsg::V8System& v8System;
   capnp::ByteStreamFactory byteStreamFactory;
   capnp::HttpOverCapnpFactory httpOverCapnpFactory;
@@ -295,6 +301,15 @@ class Server::Service: public IoChannelFactory::SubrequestChannel {
   // request then discarded.
   virtual kj::Own<WorkerInterface> startRequest(
       IoChannelFactory::SubrequestMetadata metadata) override = 0;
+
+  // Like startRequest(), but runs the invocation under the given request limit enforcer
+  // instead of the service's default. Only meaningful for dynamic worker entrypoints reached
+  // through the Worker Loader, which carry per-invocation resource limits; the default
+  // implementation rejects, since no other service can honor a caller-supplied enforcer.
+  virtual kj::Own<WorkerInterface> startRequest(
+      IoChannelFactory::SubrequestMetadata metadata, kj::Own<LimitEnforcer> limitEnforcer) {
+    KJ_FAIL_REQUIRE("this service cannot run under a caller-supplied limit enforcer");
+  }
 
   // Returns true if the service exports the given handler, e.g. `fetch`, `scheduled`, etc.
   virtual bool hasHandler(kj::StringPtr handlerName) = 0;
@@ -339,11 +354,20 @@ class Server::ActorClass: public IoChannelFactory::ActorClassChannel {
       kj::Maybe<kj::Own<Worker::Actor::HibernationManager>> manager,
       kj::Maybe<rpc::Container::Client> container,
       jsg::Dict<kj::String> containerImages,
-      kj::Maybe<Worker::Actor::FacetManager&> facetManager) = 0;
+      kj::Maybe<Worker::Actor::FacetManager&> facetManager,
+      kj::Maybe<kj::Own<Worker::Actor::WaitUntilTaskTracker>> waitUntilTaskTracker) = 0;
 
   // Start a request on the actor. (The actor must have been created using newActor().)
   virtual kj::Own<WorkerInterface> startRequest(
       IoChannelFactory::SubrequestMetadata metadata, kj::Own<Worker::Actor> actor) = 0;
+
+  // Like startRequest(), but runs the invocation under the given request limit enforcer
+  // instead of the service's default. See Server::Service::startRequest() for the scope.
+  virtual kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata,
+      kj::Own<Worker::Actor> actor,
+      kj::Own<LimitEnforcer> limitEnforcer) {
+    KJ_FAIL_REQUIRE("this actor class cannot run under a caller-supplied limit enforcer");
+  }
 
   virtual kj::Own<ActorClass> forProps(Frankenvalue props, Persistent persistent) {
     KJ_FAIL_REQUIRE("can't override props for this actor class");
@@ -490,15 +514,40 @@ class Server::ActorNamespace final {
                               public kj::Refcounted,
                               public Worker::Actor::FacetManager {
    public:
+    class HostWaitUntilTracker final: public Worker::Actor::WaitUntilTaskTracker {
+     public:
+      explicit HostWaitUntilTracker(ActorContainer& owner): owner(owner) {}
+      kj::Own<Worker::Actor::WaitUntilTaskHandle> registerTask() override {
+        if (!owner.privateHostContainerTenant) return {};
+        class Handle final: public Worker::Actor::WaitUntilTaskHandle {
+         public:
+          explicit Handle(ActorContainer& owner)
+              : activity(kj::refcounted<HostContainerActivity>(*owner.root.tracker, owner.timer)) {}
+          ~Handle() noexcept override {}
+
+         private:
+          kj::Own<HostContainerActivity> activity;
+        };
+        return kj::heap<Handle>(owner);
+      }
+
+     private:
+      ActorContainer& owner;
+    };
+
     // Information which is needed before start() can be called, but may not be available yet
     // when the ActorContainer is constructed (especially in the case of facets).
     struct ClassAndId {
       kj::Own<ActorClass> actorClass;
       Worker::Actor::Id id;
+      kj::Maybe<uint> logicalDepth;
 
-      ClassAndId(kj::Own<ActorClass> actorClass, Worker::Actor::Id id)
+      ClassAndId(kj::Own<ActorClass> actorClass,
+          Worker::Actor::Id id,
+          kj::Maybe<uint> logicalDepth = kj::none)
           : actorClass(kj::mv(actorClass)),
-            id(kj::mv(id)) {}
+            id(kj::mv(id)),
+            logicalDepth(logicalDepth) {}
     };
 
     ActorContainer(kj::String key,
@@ -510,7 +559,7 @@ class Server::ActorNamespace final {
           tracker(kj::refcounted<RequestTracker>(*this)),
           ns(ns),
           root(parent.map([](ActorContainer& p) -> ActorContainer& { return p.root; })
-                   .orDefault(*this)),
+                  .orDefault(*this)),
           parent(parent),
           timer(timer),
           lastAccess(makeLastAccess(parent, timer)) {
@@ -540,6 +589,8 @@ class Server::ActorNamespace final {
     }
 
     ~ActorContainer() noexcept(false) {
+      revokeHostContainerCallbacks();
+      weakSelf->invalidate();
       // Shutdown the tracker so we don't use active/inactive hooks anymore.
       tracker->shutdown();
 
@@ -562,6 +613,11 @@ class Server::ActorNamespace final {
     void active() override {
       // We're handling a new request, cancel the eviction promise.
       shutdownTask = kj::none;
+      if (&root == this) {
+        KJ_IF_SOME(inactivity, hostContainerInactivity) {
+          inactivity->active();
+        }
+      }
     }
 
     void inactive() override {
@@ -569,6 +625,11 @@ class Server::ActorNamespace final {
         fulfiller->fulfill();
       }
       inactiveFulfillers.clear();
+      if (&root == this) {
+        KJ_IF_SOME(inactivity, hostContainerInactivity) {
+          inactivity->inactive();
+        }
+      }
 
       if (ns.isEvictable()) {
         KJ_IF_SOME(a, actor) {
@@ -604,6 +665,12 @@ class Server::ActorNamespace final {
       // If anyone holds a reference to the container other than the actor map, then it must be
       // a client.
       if (isShared()) return true;
+      if (&root == this && hasHostContainerAttachment) {
+        if (tracker->isActive()) return true;
+        KJ_IF_SOME(inactivity, hostContainerInactivity) {
+          if (inactivity->retainsOwner()) return true;
+        }
+      }
       for (auto& facet: facets) {
         if (facet.value->hasClients()) return true;
       }
@@ -623,7 +690,9 @@ class Server::ActorNamespace final {
           requireNotBroken();
         }
 
-        auto& [actorClass, id] = KJ_ASSERT_NONNULL(classAndId.tryGet<ClassAndId>());
+        auto& resolved = KJ_ASSERT_NONNULL(classAndId.tryGet<ClassAndId>());
+        auto& actorClass = resolved.actorClass;
+        auto& id = resolved.id;
 
         KJ_IF_SOME(promise, actorClass->whenReady()) {
           co_await promise;
@@ -750,10 +819,372 @@ class Server::ActorNamespace final {
     }
 
     uint getDepth() const override {
+      KJ_IF_SOME(resolved, classAndId.tryGet<ClassAndId>()) {
+        KJ_IF_SOME(depth, resolved.logicalDepth) {
+          return depth;
+        }
+      }
       KJ_IF_SOME(p, parent) {
         return 1 + p.getDepth();
       }
       return 0;
+    }
+
+    kj::Promise<void> ensureHostContainerAttached() override {
+      auto& tenant = JSG_REQUIRE_NONNULL(
+          facets.findEntry("tenant"_kj), Error, "The host has no declared tenant facet.");
+      co_await tenant.value->getActor().ignoreResult().attach(tenant.value->addRef());
+    }
+
+    void revokeHostContainerCallbacks() override {
+      if (&root == this || privateHostContainerTenant) root.hostContainerInactivity = kj::none;
+      KJ_IF_SOME(state, hostContainerEgress) {
+        state->revoke();
+      }
+      KJ_IF_SOME(client, hostContainerClient) {
+        client->revokeHostCallbacks();
+      }
+    }
+
+    class HostContainerStartedEvent final: public WorkerInterface::CustomEvent {
+     public:
+      kj::Promise<Result> run(kj::Own<IoContext_IncomingRequest> incoming,
+          kj::Maybe<kj::StringPtr>,
+          kj::Maybe<Worker_VersionInfo>,
+          Frankenvalue,
+          kj::TaskSet& tasks,
+          bool) override {
+        incoming->delivered();
+        KJ_DEFER(incoming->drain(tasks, kj::mv(incoming)));
+        auto& context = incoming->getContext();
+        auto& actor = JSG_REQUIRE_NONNULL(
+            context.getActor(), Error, "Native Container attachment is unavailable.");
+        actor.ensureConstructed(context);
+        co_await actor.hostContainerStarted();
+        co_return Result{.outcome = EventOutcome::OK};
+      }
+      kj::Promise<Result> sendRpc(capnp::HttpOverCapnpFactory&,
+          capnp::ByteStreamFactory&,
+          FrankenvalueHandler&,
+          rpc::EventDispatcher::Client) override {
+        JSG_FAIL_REQUIRE(Error, "Native Container attachment is local only.");
+      }
+      kj::Promise<Result> notSupported() override {
+        JSG_FAIL_REQUIRE(Error, "Native Container attachment is unavailable.");
+      }
+      uint16_t getType() override {
+        return 0;
+      }
+      tracing::EventInfo getEventInfo() const override {
+        return tracing::CustomEventInfo();
+      }
+    };
+
+    class HostContainerControlEvent final: public WorkerInterface::CustomEvent {
+     public:
+      explicit HostContainerControlEvent(kj::Function<kj::Promise<void>()> operation)
+          : operation(kj::mv(operation)) {}
+      kj::Promise<Result> run(kj::Own<IoContext_IncomingRequest> incoming,
+          kj::Maybe<kj::StringPtr>,
+          kj::Maybe<Worker_VersionInfo>,
+          Frankenvalue,
+          kj::TaskSet& tasks,
+          bool) override {
+        incoming->delivered();
+        KJ_DEFER(incoming->drain(tasks, kj::mv(incoming)));
+        co_await operation();
+        co_return Result{.outcome = EventOutcome::OK};
+      }
+      kj::Promise<Result> sendRpc(capnp::HttpOverCapnpFactory&,
+          capnp::ByteStreamFactory&,
+          FrankenvalueHandler&,
+          rpc::EventDispatcher::Client) override {
+        JSG_FAIL_REQUIRE(Error, "Native Container control is local only.");
+      }
+      kj::Promise<Result> notSupported() override {
+        JSG_FAIL_REQUIRE(Error, "Native Container control is unavailable.");
+      }
+      uint16_t getType() override {
+        return 0;
+      }
+      tracing::EventInfo getEventInfo() const override {
+        return tracing::CustomEventInfo();
+      }
+
+     private:
+      kj::Function<kj::Promise<void>()> operation;
+    };
+
+    kj::Promise<void> hostContainerStarted(bool newExecution) override {
+      auto& tenant = JSG_REQUIRE_NONNULL(
+          facets.findEntry("tenant"_kj), Error, "The host has no declared tenant facet.");
+      if (newExecution) {
+        // Reconstruct against the proved execution. A prior cold constructor cannot observe a
+        // later native start; retiring its context also fences callbacks from the old execution.
+        auto& facet = *tenant.value;
+        facet.onBrokenTask = kj::none;
+        facet.shutdownTask = kj::none;
+        for (auto& child: facet.facets) {
+          child.value->abort(KJ_EXCEPTION(DISCONNECTED, "Container execution changed."));
+        }
+        facet.facets.clear();
+        KJ_IF_SOME(actor, facet.actor) {
+          actor->abort(KJ_EXCEPTION(DISCONNECTED, "Container execution changed."));
+        }
+        facet.actor = kj::none;
+        facet.manager = kj::none;
+        facet.containerClient = kj::none;
+        facet.hostContainerRegistrar = kj::none;
+      }
+      auto request = co_await tenant.value->startRequest({}).attach(tenant.value->addRef());
+      co_await request->customEvent(kj::heap<HostContainerStartedEvent>());
+    }
+
+    void retireHostContainerOwner() {
+      revokeHostContainerCallbacks();
+      hostContainerClient = kj::none;
+      hostContainerLease = kj::none;
+      hostContainerEgress = kj::none;
+      if (hasHostContainerAttachment) {
+        // Its loaded class contains an owner-scoped grant. Retire that class with the Root so
+        // the next owner attaches a fresh grant, while retaining the facet's durable storage.
+        abortFacet("tenant", KJ_EXCEPTION(DISCONNECTED, "Container owner became inactive."));
+        hasHostContainerAttachment = false;
+      }
+    }
+
+    void setHostContainerEgressRegistrar(
+        kj::Own<IoChannelFactory::HostContainerEgressRegistrar> registrar) override {
+      JSG_REQUIRE(parent != kj::none && key == "tenant", Error,
+          "Container attachment requires a host-owned tenant facet.");
+      hostContainerRegistrar = kj::mv(registrar);
+    }
+    kj::Maybe<kj::Own<IoChannelFactory::HostContainerEgressRegistrar>>
+    getHostContainerEgressRegistrar() override {
+      KJ_IF_SOME(registrar, hostContainerRegistrar) {
+        return kj::addRef(*registrar);
+      }
+      return kj::none;
+    }
+    IoChannelFactory::HostContainerAttachment attachHostContainer(HostContainerOwner& owner,
+        ResolveHostContainerLease resolve,
+        CaptureHostContainerSnapshot capture,
+        kj::Own<IoChannelFactory::SubrequestChannel> outbound) override {
+      JSG_REQUIRE(parent != kj::none && &KJ_ASSERT_NONNULL(parent) == &owner && &root == &owner &&
+              key == "tenant",
+          Error, "Container attachments require the host's declared tenant facet.");
+      privateHostContainerTenant = true;
+      root.hasHostContainerAttachment = true;
+      root.revokeHostContainerCallbacks();
+      root.hostContainerEgress = kj::refcounted<ContainerClient::EgressState>();
+      auto staged = kj::addRef(*KJ_ASSERT_NONNULL(root.hostContainerEgress));
+      auto stageEgress = [weak = root.weakSelf->addRef(), state = kj::addRef(*staged)](
+                             uint16_t method, capnp::AnyPointer::Reader params) mutable {
+        auto& owner = JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+        JSG_REQUIRE(owner.hostContainerEgress != kj::none &&
+                KJ_ASSERT_NONNULL(owner.hostContainerEgress).get() == state.get(),
+            Error, "Container execution authority changed.");
+        if (method == 8) {
+          auto args = params.getAs<rpc::Container::SetEgressHttpParams>();
+          state->registerMapping(owner.ns.channelTokenHandler, EgressProtocol::HTTP,
+              args.getHostPort(), args.getChannelToken());
+        } else if (method == 9) {
+          auto args = params.getAs<rpc::Container::SetEgressHttpsParams>();
+          state->registerMapping(owner.ns.channelTokenHandler, EgressProtocol::HTTPS,
+              args.getHostPort(), args.getChannelToken());
+        } else {
+          KJ_REQUIRE(method == 13);
+          auto args = params.getAs<rpc::Container::SetEgressTcpParams>();
+          state->registerMapping(owner.ns.channelTokenHandler, EgressProtocol::TCP,
+              args.getHostPort(), args.getChannelToken());
+        }
+      };
+      auto registerNativeEgress =
+          [weak = root.weakSelf->addRef(), state = kj::addRef(*staged)](bool admitted,
+              uint16_t method, kj::String hostPort,
+              kj::Own<IoChannelFactory::SubrequestChannel> channel) mutable -> kj::Promise<void> {
+        auto& owner = JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+        JSG_REQUIRE(owner.hostContainerEgress != kj::none &&
+                KJ_ASSERT_NONNULL(owner.hostContainerEgress).get() == state.get(),
+            Error, "Container execution authority changed.");
+        auto protocol = method == 8 ? EgressProtocol::HTTP
+            : method == 9           ? EgressProtocol::HTTPS
+                                    : EgressProtocol::TCP;
+        if (admitted) {
+          co_await KJ_ASSERT_NONNULL(owner.hostContainerClient)
+              ->registerHostEgress(protocol, hostPort, kj::mv(channel));
+        } else {
+          state->registerMapping(protocol, hostPort, kj::mv(channel));
+        }
+      };
+      auto authority = kj::refcounted<HostContainerAuthority>(kj::mv(resolve), kj::mv(capture));
+      auto captureSnapshot =
+          [weak = root.weakSelf->addRef(), state = kj::addRef(*staged),
+              authority = kj::addRef(*authority)](kj::String expectedLeaseKey,
+              kj::Maybe<kj::String> name,
+              kj::Maybe<kj::String> directory) mutable -> kj::Promise<HostContainerSnapshot> {
+        auto requireCurrent = [&]() {
+          auto& owner =
+              JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+          JSG_REQUIRE(owner.hostContainerEgress != kj::none &&
+                  KJ_ASSERT_NONNULL(owner.hostContainerEgress).get() == state.get() &&
+                  owner.hostContainerLease != kj::none &&
+                  KJ_ASSERT_NONNULL(owner.hostContainerLease).leaseKey == expectedLeaseKey,
+              Error, "Container execution authority changed.");
+        };
+        requireCurrent();
+        auto& owner = JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+        kj::Maybe<HostContainerSnapshot> result;
+        auto control = co_await owner.startRequest({});
+        co_await control->customEvent(kj::heap<HostContainerControlEvent>(
+            [&result, authority = kj::addRef(*authority),
+                expectedLeaseKey = kj::str(expectedLeaseKey), name = kj::mv(name),
+                directory = kj::mv(directory)]() mutable -> kj::Promise<void> {
+          result = co_await authority->capture(
+              kj::mv(expectedLeaseKey), kj::mv(name), kj::mv(directory));
+        }));
+        control = nullptr;
+        requireCurrent();
+        co_return kj::mv(KJ_ASSERT_NONNULL(result));
+      };
+      auto configureInactivity = [weak = root.weakSelf->addRef(), state = kj::addRef(*staged),
+                                     authority = kj::addRef(*authority)](
+                                     int64_t durationMs) mutable {
+        auto& owner = JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+        JSG_REQUIRE(owner.hostContainerEgress != kj::none &&
+                KJ_ASSERT_NONNULL(owner.hostContainerEgress).get() == state.get(),
+            Error, "Container execution authority changed.");
+        if (owner.hostContainerInactivity == kj::none) {
+          owner.hostContainerInactivity =
+              kj::heap<HostContainerInactivity>(owner.timer, owner.tracker->isActive(),
+                  [weak = weak->addRef(), state = kj::addRef(*state),
+                      authority = kj::addRef(*authority)]() mutable -> kj::Promise<void> {
+            auto& owner =
+                JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+            auto keepOwner = owner.addRef();
+            auto expected =
+                owner.hostContainerLease.map([](auto& lease) { return kj::str(lease.leaseKey); });
+            // Only the bounded stop operation creates a control request; the idle timer is not activity.
+            KJ_DEFER(if (!owner.tracker->isActive()) {
+              owner.shutdownTask = owner.handleShutdown().eagerlyEvaluate(
+                  [](kj::Exception&&) { KJ_LOG(ERROR, "Container owner retirement failed."); });
+            });
+            auto request = co_await owner.startRequest({});
+            co_await request->customEvent(kj::heap<HostContainerControlEvent>(
+                [&owner, state = kj::addRef(*state), authority = kj::addRef(*authority),
+                    expected = kj::mv(expected)]() mutable -> kj::Promise<void> {
+              auto turn = owner.hostContainerMutations->take();
+              KJ_DEFER(turn.fulfiller->fulfill());
+              co_await turn.promise;
+              JSG_REQUIRE(owner.hostContainerEgress != kj::none &&
+                      KJ_ASSERT_NONNULL(owner.hostContainerEgress).get() == state.get(),
+                  Error, "Container execution authority changed.");
+              KJ_IF_SOME(key, expected) {
+                JSG_REQUIRE(owner.hostContainerLease != kj::none &&
+                        KJ_ASSERT_NONNULL(owner.hostContainerLease).leaseKey == key,
+                    Error, "Container execution authority changed.");
+                co_await authority->resolve(false, true, false, kj::str(""), kj::str(key), false);
+                co_await authority->resolve(false, true, true, kj::str(""), kj::str(key), false);
+                // Both callbacks are generation fenced; only positive platform cleanup reaches here.
+                KJ_ASSERT_NONNULL(owner.hostContainerClient)->revokeHostCallbacks();
+                owner.hostContainerClient = kj::none;
+                owner.hostContainerLease = kj::none;
+              }
+            }));
+          });
+        }
+        KJ_ASSERT_NONNULL(owner.hostContainerInactivity)->configure(durationMs);
+      };
+      // A newly constructed DO starts with the local actor eviction interval. Its setter can
+      // replace this duration, but ordinary operations never reset the configured policy.
+      configureInactivity(10000);
+      auto weak = root.weakSelf->addRef();
+      auto getClient =
+          [weak = kj::mv(weak), tenant = weakSelf->addRef(), authority = kj::addRef(*authority),
+              outbound = kj::mv(outbound), staged = kj::mv(staged)](bool start, bool stop,
+              bool completed, kj::String startup, kj::String expectedLeaseKey,
+              bool monitor) mutable -> kj::Promise<kj::Maybe<HostContainerRpc::Resolved>> {
+        // Retain the Root across admission. Automatic monitor RPCs only observe state; explicit
+        // tenant monitor() calls register their own activity through IoContext::awaitIo().
+        auto& initialOwner =
+            JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+        kj::Own<void> activity =
+            kj::refcounted<HostContainerActivity>(*initialOwner.tracker, initialOwner.timer);
+        kj::Maybe<HostContainerLease> lease;
+        auto control = co_await initialOwner.startRequest({});
+        co_await control->customEvent(kj::heap<HostContainerControlEvent>(
+            [&lease, authority = kj::addRef(*authority), start, stop, completed, monitor,
+                startup = kj::mv(startup),
+                expectedLeaseKey = kj::mv(expectedLeaseKey)]() mutable -> kj::Promise<void> {
+          lease = co_await authority->resolve(
+              start, stop, completed, kj::mv(startup), kj::mv(expectedLeaseKey), monitor);
+        }));
+        control = nullptr;
+        if (monitor) activity = {};
+        auto& owner = JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+        JSG_REQUIRE(owner.hostContainerEgress != kj::none &&
+                KJ_ASSERT_NONNULL(owner.hostContainerEgress).get() == staged.get(),
+            Error, "Container execution authority changed.");
+        if (stop && completed) {
+          KJ_IF_SOME(inactivity, owner.hostContainerInactivity) {
+            inactivity->reset();
+          }
+          KJ_IF_SOME(client, owner.hostContainerClient) {
+            client->revokeHostCallbacks();
+          }
+          owner.hostContainerClient = kj::none;
+          owner.hostContainerLease = kj::none;
+        }
+        if (lease == kj::none) co_return kj::none;
+        auto& identity = KJ_ASSERT_NONNULL(lease);
+        if (start) {
+          KJ_IF_SOME(inactivity, owner.hostContainerInactivity) {
+            if (!inactivity->retainsOwner()) inactivity->configure(10000);
+          }
+        }
+        auto configureClient = [&](ContainerClient& client) {
+          client.setHostCredentials(
+              kj::str(identity.controlToken), kj::str(identity.callbackToken));
+          client.setHostEgressState(kj::addRef(*staged));
+          client.setHostActivityFactory(
+              [weak = weak->addRef(), tenant = tenant->addRef(), state = kj::addRef(*staged),
+                  key = kj::str(identity.leaseKey)]() -> kj::Own<void> {
+            auto& current =
+                JSG_REQUIRE_NONNULL(weak->tryGet(), Error, "The Container owner has ended.");
+            JSG_REQUIRE(current.hostContainerEgress != kj::none &&
+                    KJ_ASSERT_NONNULL(current.hostContainerEgress).get() == state.get() &&
+                    current.hostContainerLease != kj::none &&
+                    KJ_ASSERT_NONNULL(current.hostContainerLease).leaseKey == key,
+                Error, "Container execution authority changed.");
+            JSG_REQUIRE(tenant->tryGet() != kj::none, Error, "The Container tenant has ended.");
+            return kj::refcounted<HostContainerActivity>(*current.tracker, current.timer);
+          });
+        };
+        KJ_IF_SOME(existing, owner.hostContainerLease) {
+          if (existing.leaseKey == identity.leaseKey) {
+            JSG_REQUIRE(existing.imageRef == identity.imageRef &&
+                    existing.providerContractSha256 == identity.providerContractSha256,
+                Error, "Container execution authority changed.");
+            configureClient(*KJ_ASSERT_NONNULL(owner.hostContainerClient));
+            co_return HostContainerRpc::Resolved{
+              rpc::Container::Client(KJ_ASSERT_NONNULL(owner.hostContainerClient)->addRef()),
+              kj::str(identity.leaseKey), kj::mv(activity), identity.inspection.clone()};
+          }
+        }
+        owner.hostContainerClient = owner.ns.getContainerClient(identity.leaseKey,
+            kj::StringPtr(identity.imageRef), ContainerPrivileges{}, kj::addRef(*outbound));
+        configureClient(*KJ_ASSERT_NONNULL(owner.hostContainerClient));
+        owner.hostContainerLease = kj::mv(identity);
+        co_return HostContainerRpc::Resolved{
+          rpc::Container::Client(KJ_ASSERT_NONNULL(owner.hostContainerClient)->addRef()),
+          kj::str(KJ_ASSERT_NONNULL(owner.hostContainerLease).leaseKey), kj::mv(activity),
+          KJ_ASSERT_NONNULL(owner.hostContainerLease).inspection.clone()};
+      };
+      auto server = kj::refcounted<HostContainerRpc>(kj::mv(getClient),
+          kj::addRef(*root.hostContainerMutations), kj::mv(stageEgress),
+          kj::mv(registerNativeEgress), kj::mv(captureSnapshot), kj::mv(configureInactivity));
+      capnp::Capability::Client grant(kj::addRef(*server));
+      return {grant.castAs<rpc::Container>(), kj::mv(server)};
     }
 
     kj::Own<IoChannelFactory::ActorChannel> getFacet(
@@ -860,6 +1291,19 @@ class Server::ActorNamespace final {
 
     // Reference to the ContainerClient (if container is enabled for this actor)
     kj::Maybe<kj::Own<ContainerClient>> containerClient;
+
+    // The root owns execution across replacement tenant facets; grants only borrow it.
+    bool hasHostContainerAttachment = false;
+    bool privateHostContainerTenant = false;
+    kj::Maybe<kj::Own<HostContainerInactivity>> hostContainerInactivity;
+    kj::Maybe<HostContainerLease> hostContainerLease;
+    kj::Maybe<kj::Own<ContainerClient>> hostContainerClient;
+    kj::Maybe<kj::Own<ContainerClient::EgressState>> hostContainerEgress;
+    kj::Maybe<kj::Own<IoChannelFactory::HostContainerEgressRegistrar>> hostContainerRegistrar;
+    kj::Own<HostContainerRpc::MutationQueue> hostContainerMutations =
+        kj::refcounted<HostContainerRpc::MutationQueue>();
+    kj::Own<WeakRef<ActorContainer>> weakSelf =
+        kj::refcounted<WeakRef<ActorContainer>>(kj::Badge<ActorContainer>(), *this);
 
     // If this is a `ForkedPromise<void>`, await the promise. When it has resolved, then
     // `classAndId` will have been replaced with the resolved `ClassAndId` value.
@@ -1064,6 +1508,12 @@ class Server::ActorNamespace final {
       // JS WebSockets.
       // TODO(someday): We could make this timeout configurable to make testing less burdensome.
       co_await timer.afterDelay(10 * kj::SECONDS);
+      // Private tenants share their Root's idle policy without becoming active requests.
+      if (&root == this || privateHostContainerTenant) {
+        KJ_IF_SOME(inactivity, root.hostContainerInactivity) {
+          if (inactivity->retainsOwner()) co_return;
+        }
+      }
       // Cancel the onBroken promise, since we're about to destroy the actor anyways and don't
       // want to trigger it.
       onBrokenTask = kj::none;
@@ -1103,6 +1553,7 @@ class Server::ActorNamespace final {
       // If setInactivityTimeout() was called, the timer still holds a reference
       // so the container stays alive until the timeout expires
       containerClient = kj::none;
+      if (parent == kj::none) retireHostContainerOwner();
     }
 
     // Test-only eviction body, used by the evict hooks (evictWhenIdle). Destroys the Worker::Actor
@@ -1174,6 +1625,7 @@ class Server::ActorNamespace final {
       // Drop our reference to the ContainerClient. If setInactivityTimeout() was called, the timer
       // still holds a reference so the container stays alive until the timeout expires.
       containerClient = kj::none;
+      if (parent == kj::none) retireHostContainerOwner();
       co_return true;
     }
 
@@ -1391,12 +1843,12 @@ class Server::ActorNamespace final {
 
         container = ns.getContainerClient(
             kj::str("workerd-", KJ_ASSERT_NONNULL(uniqueKey), "-", containerId), imageName,
-            kj::mv(privileges));
+            kj::mv(privileges), kj::none);
       }
 
       auto actor = actorClass->newActor(getTracker(), Worker::Actor::cloneId(id),
           kj::mv(makeActorCache), kj::mv(makeStorage), kj::mv(loopback), tryGetManagerRef(),
-          kj::mv(container), kj::mv(containerImages), *this);
+          kj::mv(container), kj::mv(containerImages), *this, kj::heap<HostWaitUntilTracker>(*this));
       onBrokenTask = monitorOnBroken(*actor);
       this->actor = kj::mv(actor);
     }
@@ -1407,7 +1859,8 @@ class Server::ActorNamespace final {
         kj::Function<kj::Promise<StartInfo>()> getStartInfo) {
       auto info = co_await getStartInfo();
       co_await info.ensureAllResolved();
-      co_return ClassAndId(info.actorClass.downcast<ActorClass>(), kj::mv(info.id));
+      co_return ClassAndId(
+          info.actorClass.downcast<ActorClass>(), kj::mv(info.id), info.logicalDepth);
     }
 
     kj::Array<byte> getChannelTokenImpl(IoChannelFactory::ChannelTokenUsage usage,
@@ -1447,7 +1900,8 @@ class Server::ActorNamespace final {
 
   kj::Own<ContainerClient> getContainerClient(kj::StringPtr containerId,
       kj::Maybe<kj::StringPtr> imageName,
-      ContainerPrivileges privileges) {
+      ContainerPrivileges privileges,
+      kj::Maybe<kj::Own<IoChannelFactory::SubrequestChannel>> outbound) {
     KJ_REQUIRE(!containerShutdownStarted,
         "cannot acquire a container client after graceful shutdown has begun");
 
@@ -1503,7 +1957,7 @@ class Server::ActorNamespace final {
     };
 
     auto client = kj::refcounted<ContainerClient>(byteStreamFactory, timer, dockerNetwork,
-        kj::str(dockerPathRef), kj::str(containerId),
+        kj::mv(outbound), kj::str(dockerPathRef), kj::str(containerId),
         imageName.map([](kj::StringPtr image) { return kj::str(image); }),
         kj::str(KJ_ASSERT_NONNULL(containerEgressInterceptorImage,
             "containerEgressInterceptorImage must be configured for containers.")),
@@ -2085,7 +2539,8 @@ class Server::InvalidConfigActorClass final: public ActorClass {
       kj::Maybe<kj::Own<Worker::Actor::HibernationManager>> manager,
       kj::Maybe<rpc::Container::Client> container,
       jsg::Dict<kj::String> containerImages,
-      kj::Maybe<Worker::Actor::FacetManager&> facetManager) override {
+      kj::Maybe<Worker::Actor::FacetManager&> facetManager,
+      kj::Maybe<kj::Own<Worker::Actor::WaitUntilTaskTracker>> waitUntilTaskTracker) override {
     JSG_FAIL_REQUIRE(
         Error, "Cannot instantiate Durable Object class because its config is invalid.");
   }
@@ -2113,7 +2568,7 @@ class PromisedNetworkAddress final: public kj::NetworkAddress {
  public:
   PromisedNetworkAddress(kj::Promise<kj::Own<kj::NetworkAddress>> promise)
       : promise(promise.then([this](kj::Own<kj::NetworkAddress> result) { addr = kj::mv(result); })
-                    .fork()) {}
+                .fork()) {}
 
   kj::Promise<kj::Own<kj::AsyncIoStream>> connect() override {
     KJ_IF_SOME(a, addr) {
@@ -3471,6 +3926,201 @@ struct Server::DynamicErrorReporter final: public ErrorReporter {
   }
 };
 
+class Server::HostExtensionBroker final {
+ public:
+  HostExtensionBroker(kj::Own<kj::AsyncCapabilityStream> stream,
+      kj::LowLevelAsyncIoProvider& lowLevelProvider,
+      kj::TaskSet& tasks)
+      : stream(kj::mv(stream)),
+        lowLevelProvider(lowLevelProvider),
+        tasks(tasks) {}
+
+  kj::Promise<kj::Own<kj::AsyncIoStream>> acquire(kj::String identity) {
+    KJ_REQUIRE(
+        identity.size() > 0 && identity.size() <= 128, "invalid host extension session identity");
+    auto previous = queue.addBranch();
+    auto turn = kj::newPromiseAndFulfiller<void>();
+    queue = turn.promise.fork();
+    auto result = kj::newPromiseAndFulfiller<kj::Own<kj::AsyncIoStream>>();
+    // The broker stream is ordered. Keep reading this response even if the caller is canceled, or
+    // the next acquire could consume the abandoned FD and attach it to the wrong identity.
+    tasks.add(previous.then([this, identity = kj::mv(identity), done = kj::mv(turn.fulfiller),
+                                result = kj::mv(result.fulfiller)]() mutable {
+      auto frame = kj::heapArray<byte>(6 + identity.size());
+      frame[0] = 'O';
+      frame[1] = 'C';
+      frame[2] = 'H';
+      frame[3] = '1';
+      frame[4] = static_cast<byte>(identity.size() >> 8);
+      frame[5] = static_cast<byte>(identity.size());
+      frame.slice(6).copyFrom(identity.asBytes());
+      return acquireForCaller(kj::mv(frame), kj::mv(result), kj::mv(done));
+    }));
+    return kj::mv(result.promise);
+  }
+
+ private:
+  kj::Promise<void> acquireForCaller(kj::Array<byte> frame,
+      kj::Own<kj::PromiseFulfiller<kj::Own<kj::AsyncIoStream>>> result,
+      kj::Own<kj::PromiseFulfiller<void>> done) {
+    KJ_DEFER(done->fulfill());
+    try {
+      auto acquired = co_await acquireOne(kj::mv(frame));
+      if (result->isWaiting()) result->fulfill(kj::mv(acquired));
+    } catch (kj::Exception& exception) {
+      if (result->isWaiting()) result->reject(kj::mv(exception));
+    }
+  }
+
+  kj::Promise<kj::Own<kj::AsyncIoStream>> acquireOne(kj::Array<byte> frame) {
+    co_await stream->write(frame.asPtr());
+    byte status;
+    kj::OwnFd fd;
+    auto result = co_await stream->tryReadWithFds(&status, 1, 1, &fd, 1);
+    KJ_REQUIRE(result.byteCount == 1 && result.capCount == 1 && status == 0,
+        "invalid host extension broker response");
+    co_return lowLevelProvider.wrapSocketFd(kj::mv(fd));
+  }
+
+  kj::Own<kj::AsyncCapabilityStream> stream;
+  kj::LowLevelAsyncIoProvider& lowLevelProvider;
+  kj::TaskSet& tasks;
+  kj::ForkedPromise<void> queue = kj::Promise<void>(kj::READY_NOW).fork();
+};
+
+void Server::enableHostExtensionBroker(
+    kj::Own<kj::AsyncCapabilityStream> stream, kj::LowLevelAsyncIoProvider& lowLevelProvider) {
+  KJ_REQUIRE(hostExtensionBroker == kj::none, "host extension broker already configured");
+  tasks.add(stream->whenWriteDisconnected().then(
+      []() -> kj::Promise<void> { KJ_FAIL_REQUIRE("host extension broker disconnected"); }));
+  hostExtensionBroker = kj::heap<HostExtensionBroker>(kj::mv(stream), lowLevelProvider, tasks);
+}
+
+class Server::HostExtensionSession final: public IoChannelFactory::HostExtensionChannel {
+ public:
+  HostExtensionSession(Server::HostExtensionBroker& broker, kj::String identity)
+      : broker(broker),
+        identity(kj::mv(identity)) {}
+
+  kj::Promise<kj::Array<byte>> call(uint32_t method, kj::Array<byte> payload) override {
+    // ponytail: serialize calls per port; split acquisition from RPC concurrency if extension
+    // throughput becomes material for the single-machine deployment profile.
+    auto turn = getTurn();
+    co_await turn.ready;
+    KJ_DEFER(turn.done->fulfill());
+    try {
+      if (connection == kj::none) {
+        auto stream = co_await broker.acquire(kj::str(identity));
+        connection = kj::refcounted<Connection>(kj::mv(stream));
+      }
+      auto& active = KJ_ASSERT_NONNULL(connection);
+      auto request = active->client.callRequest();
+      request.setMethod(method);
+      request.setPayload(payload);
+      auto response = co_await request.send();
+      auto result = response.getPayload();
+      KJ_REQUIRE(result.size() <= 8 * 1024 * 1024, "host extension response is too large");
+      co_return kj::heapArray<byte>(result.asBytes());
+    } catch (...) {
+      connection = kj::none;
+      throw;
+    }
+  }
+
+  kj::Promise<kj::Own<Stream>> openStream(uint32_t method, kj::Array<byte> payload) override {
+    auto turn = getTurn();
+    co_await turn.ready;
+    KJ_DEFER(turn.done->fulfill());
+    try {
+      if (connection == kj::none) {
+        auto stream = co_await broker.acquire(kj::str(identity));
+        connection = kj::refcounted<Connection>(kj::mv(stream));
+      }
+      auto active = kj::addRef(*KJ_ASSERT_NONNULL(connection));
+      auto request = active->client.openStreamRequest();
+      request.setMethod(method);
+      request.setPayload(payload);
+      auto remote = request.send().getStream();
+      co_return kj::refcounted<RemoteStream>(kj::addRef(*this), kj::mv(active), kj::mv(remote));
+    } catch (...) {
+      connection = kj::none;
+      throw;
+    }
+  }
+
+ private:
+  struct Connection: public kj::Refcounted {
+    explicit Connection(kj::Own<kj::AsyncIoStream> stream)
+        : stream(kj::mv(stream)),
+          rpcSystem(*this->stream),
+          client(rpcSystem.bootstrap().castAs<rpc::HostExtension>()) {}
+
+    kj::Own<kj::AsyncIoStream> stream;
+    capnp::TwoPartyClient rpcSystem;
+    rpc::HostExtension::Client client;
+  };
+
+  class RemoteStream final: public Stream {
+   public:
+    RemoteStream(kj::Own<HostExtensionSession> owner,
+        kj::Own<Connection> connection,
+        rpc::HostExtensionStream::Client client)
+        : owner(kj::mv(owner)),
+          connection(kj::mv(connection)),
+          client(kj::mv(client)) {}
+
+    kj::Promise<ReadResult> read(uint32_t maxBytes) override {
+      KJ_REQUIRE(maxBytes > 0 && maxBytes <= 64 * 1024, "invalid host extension stream read size");
+      try {
+        auto request = client.readRequest();
+        request.setMaxBytes(maxBytes);
+        auto response = co_await request.send();
+        auto payload = response.getPayload();
+        KJ_REQUIRE(payload.size() <= maxBytes, "host extension stream returned an oversized chunk");
+        co_return ReadResult{
+          .payload = kj::heapArray<byte>(payload.asBytes()),
+          .eof = response.getEof(),
+        };
+      } catch (...) {
+        owner->invalidate(*connection);
+        throw;
+      }
+    }
+
+    void cancel() override {
+      client.cancelRequest().sendIgnoringResult().detach([](kj::Exception&&) {});
+    }
+
+   private:
+    kj::Own<HostExtensionSession> owner;
+    kj::Own<Connection> connection;
+    rpc::HostExtensionStream::Client client;
+  };
+
+  struct Turn {
+    kj::Promise<void> ready;
+    kj::Own<kj::PromiseFulfiller<void>> done;
+  };
+
+  Turn getTurn() {
+    auto next = kj::newPromiseAndFulfiller<void>();
+    auto ready = calls.addBranch();
+    calls = next.promise.fork();
+    return {kj::mv(ready), kj::mv(next.fulfiller)};
+  }
+
+  void invalidate(Connection& failed) {
+    KJ_IF_SOME(active, connection) {
+      if (active.get() == &failed) connection = kj::none;
+    }
+  }
+
+  Server::HostExtensionBroker& broker;
+  kj::String identity;
+  kj::Maybe<kj::Own<Connection>> connection;
+  kj::ForkedPromise<void> calls = kj::Promise<void>(kj::READY_NOW).fork();
+};
+
 class Server::WorkerService final: public Service,
                                    private kj::TaskSet::ErrorHandler,
                                    public IoChannelFactory,
@@ -3487,7 +4137,10 @@ class Server::WorkerService final: public Service,
     kj::Maybe<const kj::Directory&> actorStorage;
     kj::Array<kj::Own<IoChannelFactory::SubrequestChannel>> tails;
     kj::Array<kj::Own<IoChannelFactory::SubrequestChannel>> streamingTails;
-    kj::Array<kj::Rc<WorkerLoaderNamespace>> workerLoaders;
+    kj::Array<kj::Own<IoChannelFactory::WorkerLoaderChannel>> workerLoaders;
+    kj::Array<kj::Own<IoChannelFactory::HostFacetChannel>> hostFacets;
+    kj::Array<kj::Own<IoChannelFactory::HostExtensionChannel>> hostExtensions;
+    kj::Maybe<HostExtensionBroker&> hostExtensionBroker;
     kj::Maybe<kj::Network&> workerdDebugPortNetwork;
     kj::Maybe<Server&> workerdDebugPortServer;
   };
@@ -3512,6 +4165,8 @@ class Server::WorkerService final: public Service,
       kj::Maybe<kj::String> containerEgressInterceptorImageParam,
       ActorStorageIsLocalDisk actorStorageIsLocalDisk,
       bool isDynamic,
+      kj::Maybe<kj::Rc<StandaloneIsolateLimitState>> isolateLimitStateParam,
+      EffectiveResourceLimits requestLimitsParam,
       kj::Maybe<kj::Function<void()>> abortIsolateCallback = kj::none,
       kj::Maybe<kj::String> accessBlobHeaderNameParam = kj::none)
       : channelTokenHandler(channelTokenHandler),
@@ -3531,6 +4186,8 @@ class Server::WorkerService final: public Service,
         containerEgressInterceptorImage(kj::mv(containerEgressInterceptorImageParam)),
         actorStorageIsLocalDisk(actorStorageIsLocalDisk),
         isDynamic(isDynamic),
+        isolateLimitState(kj::mv(isolateLimitStateParam)),
+        requestLimits(requestLimitsParam),
         abortIsolateCallback(kj::mv(abortIsolateCallback)),
         accessBlobHeaderName(kj::mv(accessBlobHeaderNameParam)) {}
 
@@ -3596,6 +4253,18 @@ class Server::WorkerService final: public Service,
 
   void requireAllowsTransfer() override {
     if (isDynamic) throwDynamicEntrypointTransferError();
+  }
+
+  // The callback holds a weak reference to the loader stub. Specialized ctx.exports channels
+  // acquire a strong reference so that a child can keep its parent alive without making the
+  // parent's own loopback channel table cyclic. It also checks namespace revocation.
+  void setInheritDynamicWorkerTails(bool enabled) {
+    inheritDynamicWorkerTails = enabled;
+  }
+
+  void setDynamicOwner(kj::Function<kj::Own<WorkerStubChannel>()> retainOwner) {
+    KJ_REQUIRE(isDynamic);
+    retainDynamicOwner = kj::mv(retainOwner);
   }
 
   kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> getTokenMaybeSync(
@@ -3815,6 +4484,16 @@ class Server::WorkerService final: public Service,
     return startRequest(kj::mv(metadata), kj::none, {}, kj::none, false);
   }
 
+  kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata,
+      kj::Own<LimitEnforcer> limitEnforcer) override {
+    if (!isDynamic) {
+      metadata.restoredSelfTokenFactory =
+          kj::refcounted<StaticServiceSelfTokenFactory>(kj::addRef(*this), kj::none);
+    }
+
+    return startRequest(kj::mv(metadata), kj::none, {}, kj::none, false, kj::mv(limitEnforcer));
+  }
+
   // Get whether self-tokens should be persistent, which is the case if the
   // `allow_irrevocable_stub_storage` compat flag is set.
   Persistent selfTokensArePersistent() {
@@ -3958,7 +4637,8 @@ class Server::WorkerService final: public Service,
       kj::Maybe<kj::StringPtr> entrypointName,
       Frankenvalue props,
       kj::Maybe<kj::Own<Worker::Actor>> actor = kj::none,
-      bool isTracer = false) {
+      bool isTracer = false,
+      kj::Maybe<kj::Own<LimitEnforcer>> limitEnforcerOverride = kj::none) {
     TRACE_EVENT("workerd", "Server::WorkerService::startRequest()");
 
     KJ_IF_SOME(headerName, accessBlobHeaderName) {
@@ -3968,15 +4648,16 @@ class Server::WorkerService final: public Service,
       // constructed.
       return kj::heap<AccessHeaderExtractor>(kj::str(headerName), accessBindingServiceChannel,
           [this, metadata = kj::mv(metadata), entrypointName, props = kj::mv(props),
-              actor = kj::mv(actor), isTracer](
+              actor = kj::mv(actor), isTracer,
+              limitEnforcerOverride = kj::mv(limitEnforcerOverride)](
               kj::Maybe<kj::Own<AccessInfo>> accessInfo) mutable -> kj::Own<WorkerInterface> {
         return createEntrypoint(kj::mv(metadata), entrypointName, kj::mv(props), kj::mv(actor),
-            isTracer, kj::mv(accessInfo));
+            isTracer, kj::mv(accessInfo), kj::mv(limitEnforcerOverride));
       });
     }
 
-    return createEntrypoint(
-        kj::mv(metadata), entrypointName, kj::mv(props), kj::mv(actor), isTracer, kj::none);
+    return createEntrypoint(kj::mv(metadata), entrypointName, kj::mv(props), kj::mv(actor),
+        isTracer, kj::none, kj::mv(limitEnforcerOverride));
   }
 
   kj::Own<WorkerInterface> createEntrypoint(IoChannelFactory::SubrequestMetadata metadata,
@@ -3984,10 +4665,34 @@ class Server::WorkerService final: public Service,
       Frankenvalue props,
       kj::Maybe<kj::Own<Worker::Actor>> actor,
       bool isTracer,
-      kj::Maybe<kj::Own<AccessInfo>> accessInfo) {
+      kj::Maybe<kj::Own<AccessInfo>> accessInfo,
+      kj::Maybe<kj::Own<LimitEnforcer>> limitEnforcerOverride = kj::none) {
     auto& channels = KJ_ASSERT_NONNULL(ioChannels.tryGet<LinkedIoChannels>());
 
-    kj::Vector<kj::Own<WorkerInterface>> bufferedTailWorkers(channels.tails.size());
+    // Host collectors follow an invocation through dynamic workers only. A static service is
+    // a separate trust boundary. Trusted loader namespaces may also install fixed collectors
+    // (e.g. for an actor activation), which then follow calls to dynamic descendants.
+    if (!isDynamic) metadata.dynamicWorkerTails = {};
+    if (inheritDynamicWorkerTails) {
+      kj::Vector<kj::Own<SubrequestChannel>> inherited;
+      kj::HashSet<SubrequestChannel*> seen;
+      for (auto& tail: metadata.dynamicWorkerTails) {
+        if (!seen.contains(tail.get())) {
+          seen.insert(tail.get());
+          inherited.add(kj::mv(tail));
+        }
+      }
+      for (auto& tail: channels.tails) {
+        if (!seen.contains(tail.get())) {
+          seen.insert(tail.get());
+          inherited.add(kj::addRef(*tail));
+        }
+      }
+      metadata.dynamicWorkerTails = inherited.releaseAsArray();
+    }
+
+    kj::Vector<kj::Own<WorkerInterface>> bufferedTailWorkers(
+        channels.tails.size() + metadata.dynamicWorkerTails.size());
     kj::Vector<kj::Own<WorkerInterface>> streamingTailWorkers(channels.streamingTails.size());
     auto addWorkerIfNotRecursiveTracer = [this, isTracer](
                                              kj::Vector<kj::Own<WorkerInterface>>& workers,
@@ -4029,8 +4734,18 @@ class Server::WorkerService final: public Service,
     // we are not implementing a (more complex) mechanism to disable tracing for all test() events
     // here.
     if (entrypointName.orDefault("") != "test"_kj) {
+      kj::HashSet<SubrequestChannel*> seen;
       for (auto& service: channels.tails) {
-        addWorkerIfNotRecursiveTracer(bufferedTailWorkers, *service);
+        if (!seen.contains(service.get())) {
+          seen.insert(service.get());
+          addWorkerIfNotRecursiveTracer(bufferedTailWorkers, *service);
+        }
+      }
+      for (auto& service: metadata.dynamicWorkerTails) {
+        if (!seen.contains(service.get())) {
+          seen.insert(service.get());
+          addWorkerIfNotRecursiveTracer(bufferedTailWorkers, *service);
+        }
       }
       for (auto& service: channels.streamingTails) {
         addWorkerIfNotRecursiveTracer(streamingTailWorkers, *service);
@@ -4072,12 +4787,14 @@ class Server::WorkerService final: public Service,
         waitUntilTasks.add(tracer->onComplete().then(
             kj::coCapture([tailWorkers = bufferedTailWorkers.releaseAsArray()](
                               kj::Own<Trace> trace) mutable -> kj::Promise<void> {
-          for (auto& worker: tailWorkers) {
+          // Start every collector before awaiting completion, so a slow or failing tenant
+          // tail cannot prevent the host collector from receiving the same trace.
+          auto deliveries = KJ_MAP(worker, tailWorkers) {
             auto event = kj::heap<workerd::api::TraceCustomEvent>(
                 workerd::api::TraceCustomEvent::TYPE, kj::arr(kj::addRef(*trace)));
-            co_await worker->customEvent(kj::mv(event));
-          }
-          co_return;
+            return worker->customEvent(kj::mv(event)).ignoreResult();
+          };
+          co_await kj::joinPromises(kj::mv(deliveries));
         })));
       }
       workerTracer = kj::mv(tracer);
@@ -4103,6 +4820,24 @@ class Server::WorkerService final: public Service,
       }
     }
 
+    KJ_IF_SOME(enforcerOverride, limitEnforcerOverride) {
+      // Dynamic worker invocations carrying Standard resource limits run under a fresh
+      // per-invocation enforcer; the WorkerService itself never acts as a shared request
+      // counter, which would let concurrent invocations consume each other's budgets.
+      return newWorkerEntrypoint(threadContext, kj::atomicAddRef(*worker), entrypointName.clone(),
+          kj::mv(props), kj::mv(actor), kj::mv(enforcerOverride), {},  // ioContextDependency
+          addRefToThis(), kj::mv(observer), waitUntilTasks,
+          true,                  // tunnelExceptions
+          kj::mv(workerTracer),  // workerTracer
+          kj::mv(metadata.cfBlobJson),
+          kj::none,  // versionInfo
+          kj::mv(triggerContext),
+          false,  // isDynamicDispatch
+          kj::mv(accessInfo), kj::mv(metadata.restoredSelfTokenFactory),
+          metadata.fromPersistentStub, kj::mv(metadata.clientAddress),
+          kj::mv(metadata.dynamicWorkerTails));
+    }
+
     return newWorkerEntrypoint(threadContext, kj::atomicAddRef(*worker), entrypointName.clone(),
         kj::mv(props), kj::mv(actor),
         kj::attachRef(static_cast<LimitEnforcer&>(*this), kj::addRef(*this)),
@@ -4115,7 +4850,7 @@ class Server::WorkerService final: public Service,
         kj::mv(triggerContext),
         false,  // isDynamicDispatch
         kj::mv(accessInfo), kj::mv(metadata.restoredSelfTokenFactory), metadata.fromPersistentStub,
-        kj::mv(metadata.clientAddress));
+        kj::mv(metadata.clientAddress), kj::mv(metadata.dynamicWorkerTails));
   }
 
  private:
@@ -4163,19 +4898,38 @@ class Server::WorkerService final: public Service,
         kj::Maybe<kj::StringPtr> entrypoint,
         kj::Maybe<Frankenvalue> props,
         const kj::HashSet<kj::String>& handlers,
-        Persistent persistent = Persistent::NO)
+        Persistent persistent = Persistent::NO,
+        kj::Maybe<kj::Own<WorkerStubChannel>> dynamicOwner = kj::none)
         : worker(kj::addRef(worker)),
           entrypoint(entrypoint),
           handlers(handlers),
           props(kj::mv(props)),
-          persistent(persistent) {}
+          persistent(persistent),
+          dynamicOwner(kj::mv(dynamicOwner)) {}
 
     kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata) override {
       return startRequest(kj::mv(metadata), false);
     }
 
+    kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata,
+        kj::Own<LimitEnforcer> limitEnforcer) override {
+      return startRequest(kj::mv(metadata), kj::mv(limitEnforcer), false);
+    }
+
     kj::Own<WorkerInterface> startRequest(
         IoChannelFactory::SubrequestMetadata metadata, bool isTracer) {
+      return startRequestImpl(kj::mv(metadata), kj::none, isTracer);
+    }
+
+    kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata,
+        kj::Own<LimitEnforcer> limitEnforcer,
+        bool isTracer) {
+      return startRequestImpl(kj::mv(metadata), kj::mv(limitEnforcer), isTracer);
+    }
+
+    kj::Own<WorkerInterface> startRequestImpl(IoChannelFactory::SubrequestMetadata metadata,
+        kj::Maybe<kj::Own<LimitEnforcer>> limitEnforcerOverride,
+        bool isTracer) {
       Frankenvalue props;
       KJ_IF_SOME(p, this->props) {
         props = p.clone();
@@ -4190,6 +4944,9 @@ class Server::WorkerService final: public Service,
 
       // Figure out the self-token factory, used for restore tokens.
       if (worker->isDynamic) {
+        KJ_IF_SOME(retain, worker->retainDynamicOwner) {
+          auto owner = retain();
+        }
         // We're a dynamic worker. The only way we could have been called by anyone other than our
         // own creator is if the `ctx.restore()` mechanism was used (because otherwise, the stub
         // is not serializable and therefore could not have been shared). In this case, we would
@@ -4206,7 +4963,8 @@ class Server::WorkerService final: public Service,
             kj::refcounted<StaticServiceSelfTokenFactory>(kj::addRef(*worker), kj::addRef(*this));
       }
 
-      return worker->startRequest(kj::mv(metadata), entrypoint, kj::mv(props), kj::none, isTracer);
+      return worker->startRequest(kj::mv(metadata), entrypoint, kj::mv(props), kj::none, isTracer,
+          kj::mv(limitEnforcerOverride));
     }
 
     bool hasHandler(kj::StringPtr handlerName) override {
@@ -4225,12 +4983,18 @@ class Server::WorkerService final: public Service,
         return Service::forProps(kj::mv(props), persistent);
       }
 
+      kj::Maybe<kj::Own<WorkerStubChannel>> owner;
+      KJ_IF_SOME(retain, worker->retainDynamicOwner) {
+        owner = retain();
+      }
       return kj::refcounted<EntrypointService>(
-          *worker, entrypoint, kj::mv(props), handlers, persistent);
+          *worker, entrypoint, kj::mv(props), handlers, persistent, kj::mv(owner));
     }
 
     void requireAllowsTransfer() override {
-      worker->requireAllowsTransfer();
+      // Only explicitly specialized loopback capabilities can cross the local env boundary.
+      // RPC/storage still go through getTokenMaybeSync(), which rejects dynamic services.
+      if (dynamicOwner == kj::none) worker->requireAllowsTransfer();
     }
 
     kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> getTokenMaybeSync(
@@ -4256,6 +5020,8 @@ class Server::WorkerService final: public Service,
     // - This EntrypointService was constructed from a channel token that originated from
     //   serializing a persistent EntrypointService.
     Persistent persistent;
+
+    kj::Maybe<kj::Own<WorkerStubChannel>> dynamicOwner;
 
     friend class StaticServiceSelfTokenFactory;
   };
@@ -4283,7 +5049,8 @@ class Server::WorkerService final: public Service,
         kj::Maybe<kj::Own<Worker::Actor::HibernationManager>> manager,
         kj::Maybe<rpc::Container::Client> container,
         jsg::Dict<kj::String> containerImages,
-        kj::Maybe<Worker::Actor::FacetManager&> facetManager) override {
+        kj::Maybe<Worker::Actor::FacetManager&> facetManager,
+        kj::Maybe<kj::Own<Worker::Actor::WaitUntilTaskTracker>> waitUntilTaskTracker) override {
       TimerChannel& timerChannel = *service;
 
       // We define this event ID in the internal codebase, but to have WebSocket Hibernation
@@ -4300,7 +5067,8 @@ class Server::WorkerService final: public Service,
       return kj::refcounted<Worker::Actor>(*service->worker, tracker, kj::mv(actorId), true,
           kj::mv(makeActorCache), className, kj::mv(props), kj::mv(makeStorage), kj::mv(loopback),
           timerChannel, kj::refcounted<ActorObserver>(), kj::mv(manager), hibernationEventTypeId,
-          kj::mv(container), kj::mv(containerImages), facetManager);
+          kj::mv(container), kj::mv(containerImages), facetManager, kj::none, kj::none,
+          kj::mv(waitUntilTaskTracker));
     }
 
     kj::Own<WorkerInterface> startRequest(
@@ -4308,6 +5076,13 @@ class Server::WorkerService final: public Service,
       // The `props` parameter is empty here because props are not passed per-request, they are
       // passed at Actor construction time.
       return service->startRequest(kj::mv(metadata), className, {}, kj::mv(actor));
+    }
+
+    kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata,
+        kj::Own<Worker::Actor> actor,
+        kj::Own<LimitEnforcer> limitEnforcer) override {
+      return service->startRequest(
+          kj::mv(metadata), className, {}, kj::mv(actor), false, kj::mv(limitEnforcer));
     }
 
     kj::Own<ActorClass> forProps(Frankenvalue props, Persistent persistent) override {
@@ -4372,6 +5147,15 @@ class Server::WorkerService final: public Service,
   // `hasLocalDiskActorStorage()` when validating Workflow bindingService storage.
   ActorStorageIsLocalDisk actorStorageIsLocalDisk;
   bool isDynamic;
+  bool inheritDynamicWorkerTails = false;
+  kj::Maybe<kj::Function<kj::Own<WorkerStubChannel>()>> retainDynamicOwner;
+
+  // Present for every dynamic worker: the shared Standard isolate state (condemnation,
+  // watchdog target) and effective per-invocation request dimensions. Static workers are
+  // unlimited.
+  kj::Maybe<kj::Rc<StandaloneIsolateLimitState>> isolateLimitState;
+  EffectiveResourceLimits requestLimits;
+
   kj::Maybe<kj::Function<void()>> abortIsolateCallback;
   kj::Maybe<kj::String> accessBlobHeaderName;
   kj::Maybe<kj::uint> accessBindingServiceChannel;
@@ -4661,6 +5445,33 @@ class Server::WorkerService final: public Service,
       kj::Maybe<kj::String> name,
       kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) override;
 
+  kj::Own<WorkerLoaderChannel> getWorkerLoaderChannel(uint channel) override;
+  kj::Own<HostFacetChannel> getHostFacetChannel(uint channel) override {
+    auto& channels = KJ_REQUIRE_NONNULL(ioChannels.tryGet<LinkedIoChannels>());
+    KJ_REQUIRE(channel < channels.hostFacets.size(), "invalid host facet channel number");
+    return kj::addRef(*channels.hostFacets[channel]);
+  }
+  kj::Own<HostExtensionChannel> getHostExtensionChannel(uint channel) override {
+    auto& channels = KJ_REQUIRE_NONNULL(ioChannels.tryGet<LinkedIoChannels>());
+    KJ_REQUIRE(channel < channels.hostExtensions.size(), "invalid host extension channel number");
+    return kj::addRef(*channels.hostExtensions[channel]);
+  }
+  kj::Own<HostExtensionChannel> createHostExtensionSession(
+      uint factoryChannel, kj::String identity) override {
+    KJ_REQUIRE(factoryChannel == 0, "invalid host extension factory channel number");
+    auto& channels = KJ_REQUIRE_NONNULL(ioChannels.tryGet<LinkedIoChannels>());
+    auto& broker =
+        KJ_REQUIRE_NONNULL(channels.hostExtensionBroker, "host extension broker is not configured");
+    return kj::refcounted<HostExtensionSession>(broker, kj::mv(identity));
+  }
+  kj::Own<SubrequestChannel> wrapWorkerLoaderEntrypoint(uint factoryChannel,
+      kj::Own<SubrequestChannel> entrypoint,
+      kj::Array<kj::Own<SubrequestChannel>> tails) override;
+  kj::Own<WorkerLoaderChannel> createWorkerLoaderNamespace(
+      uint factoryChannel, kj::String name) override;
+  void revokeWorkerLoaderNamespace(uint factoryChannel, kj::String name) override;
+  void revokeWorkerLoaderNamespacePrefix(uint factoryChannel, kj::String prefix) override;
+
   kj::Network& getWorkerdDebugPortNetwork() override {
     auto& channels =
         KJ_REQUIRE_NONNULL(ioChannels.tryGet<LinkedIoChannels>(), "link() has not been called");
@@ -4821,8 +5632,10 @@ struct FutureActorClassChannel {
 };
 
 struct FutureWorkerLoaderChannel {
-  kj::String name;  // for error logging, not necessarily unique
   kj::Maybe<kj::String> id;
+  bool factory = false;
+  bool inheritTails = false;
+  kj::Maybe<kj::Own<IoChannelFactory::WorkerLoaderChannel>> capability;
 };
 
 static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
@@ -4834,6 +5647,7 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
     kj::Vector<FutureActorClassChannel>& actorClassChannels,
     kj::Vector<FutureWorkerLoaderChannel>& workerLoaderChannels,
     bool& hasWorkerdDebugPortBinding,
+    bool& hasHostExtensionFactoryBinding,
     kj::HashMap<kj::String, kj::HashMap<kj::String, Server::ActorConfig>>& actorConfigs,
     bool experimental) {
   // creates binding object or returns null and reports an error
@@ -5077,7 +5891,7 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
         KJ_IF_SOME(global,
             createBinding(workerName, conf, innerBinding, errorReporter, subrequestChannels,
                 actorChannels, actorClassChannels, workerLoaderChannels, hasWorkerdDebugPortBinding,
-                actorConfigs, experimental)) {
+                hasHostExtensionFactoryBinding, actorConfigs, experimental)) {
           innerGlobals.add(kj::mv(global));
         } else {
           // we've already communicated the error
@@ -5193,17 +6007,22 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
 
       auto loaderConf = binding.getWorkerLoader();
 
+      if (loaderConf.getFactory() && loaderConf.getInheritTails()) {
+        errorReporter.addError(kj::str("Worker loader factories cannot inherit code tails."));
+        return kj::none;
+      }
+
       FutureWorkerLoaderChannel channel;
+      channel.factory = loaderConf.getFactory();
+      channel.inheritTails = loaderConf.getInheritTails();
       if (loaderConf.hasId()) {
-        channel.name = kj::str(loaderConf.getId());
-        channel.id = kj::str(channel.name);
-      } else {
-        channel.name = kj::str(bindingName);
+        channel.id = kj::str(loaderConf.getId());
       }
 
       uint channelNumber = workerLoaderChannels.size();
       workerLoaderChannels.add(kj::mv(channel));
-      return makeGlobal(Global::WorkerLoader{.channel = channelNumber});
+      return makeGlobal(
+          Global::WorkerLoader{.channel = channelNumber, .factory = loaderConf.getFactory()});
     }
 
     case config::Worker::Binding::WORKERD_DEBUG_PORT: {
@@ -5216,6 +6035,22 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
 
       hasWorkerdDebugPortBinding = true;
       return makeGlobal(Global::WorkerdDebugPort{});
+    }
+    case config::Worker::Binding::HOST_EXTENSION_FACTORY: {
+      if (!experimental) {
+        errorReporter.addError(
+            kj::str("Host extension bindings require workerd's experimental mode."));
+        return kj::none;
+      }
+      hasHostExtensionFactoryBinding = true;
+      return makeGlobal(Global::HostExtensionFactory{.channel = 0});
+    }
+    case config::Worker::Binding::OPEN_COMPUTE_QUEUE_CODEC: {
+      if (!experimental) {
+        errorReporter.addError(kj::str("Queue codec host bindings require experimental mode."));
+        return kj::none;
+      }
+      return makeGlobal(Global::QueueWireCodec{});
     }
   }
   errorReporter.addError(kj::str(errorContext,
@@ -5257,6 +6092,9 @@ struct Server::WorkerDef {
   const kj::HashMap<kj::String, ActorConfig>& localActorConfigs;
   bool isDynamic;
 
+  kj::Maybe<kj::Array<const byte>> pythonSnapshot;
+  kj::Maybe<kj::Function<void(kj::Array<byte>)>> pythonSnapshotReceiver;
+
   FutureSubrequestChannel globalOutbound;
   kj::Maybe<FutureSubrequestChannel> cacheApiOutbound;
   kj::Vector<FutureSubrequestChannel> subrequestChannels;
@@ -5269,6 +6107,9 @@ struct Server::WorkerDef {
   kj::Vector<kj::Own<IoChannelFactory::RpcChannel>> rpcChannels;
   kj::Vector<FutureWorkerLoaderChannel> workerLoaderChannels;
   bool hasWorkerdDebugPortBinding = false;
+  bool hasHostExtensionFactoryBinding = false;
+  kj::Vector<kj::Own<IoChannelFactory::HostFacetChannel>> hostFacetChannels;
+  kj::Vector<kj::Own<IoChannelFactory::HostExtensionChannel>> hostExtensionChannels;
   kj::Array<FutureSubrequestChannel> tails;
   kj::Array<FutureSubrequestChannel> streamingTails;
 
@@ -5281,12 +6122,21 @@ struct Server::WorkerDef {
   // Similar to the `compileBindings` callback passed into `Worker`'s constructor, except that
   // `ctx.exports` is taken care of separately. This is provided as a callback since `env` is
   // constructed in a vastly different way for dynamically-loaded workers.
-  kj::Function<void(jsg::Lock& lock, const Worker::Api& api, v8::Local<v8::Object> target)>
+  kj::Function<kj::Maybe<jsg::V8Ref<v8::Function>>(
+      jsg::Lock& lock, const Worker::Api& api, v8::Local<v8::Object> target)>
       compileBindings;
 
   // If the WorkerDef was created from a DymamicWorkerSource and that
   // source contains a clone of the source bundle, this will take ownership.
   kj::Maybe<kj::Own<void>> maybeOwnedSourceCode;
+
+  // Present for every dynamic worker: the shared Standard state used by the isolate and
+  // request limit enforcers. Static workers are always unlimited.
+  kj::Maybe<kj::Rc<StandaloneIsolateLimitState>> isolateLimitState;
+
+  // Effective per-invocation request limits; meaningful only when `isolateLimitState` is
+  // present. Omitted dimensions are unlimited (defaults are materialized by the loader host).
+  EffectiveResourceLimits requestLimits;
 
   // Callback invoked when abortIsolate() is called. Used by dynamic workers to remove
   // themselves from the loader's isolate map.
@@ -5300,81 +6150,188 @@ struct Server::WorkerDef {
   kj::Maybe<config::ServiceDesignator::Reader> accessBindingServiceDesignator;
 };
 
-class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet::ErrorHandler {
+class Server::WorkerLoaderNamespace: public IoChannelFactory::WorkerLoaderChannel {
  public:
-  WorkerLoaderNamespace(Server& server, kj::String namespaceName)
+  enum Mode { LOADER, FACTORY, DELEGATED };
+
+  WorkerLoaderNamespace(Server& server, Mode mode = LOADER, bool inheritTails = false)
       : server(server),
-        namespaceName(kj::mv(namespaceName)),
-        startupTasks(*this) {}
+        mode(mode),
+        inheritTails(inheritTails) {}
+
+  bool matches(Mode expected, bool tails) const {
+    return mode == expected && inheritTails == tails;
+  }
+  bool isFactory() const {
+    return mode == FACTORY;
+  }
 
   void unlink() {
     for (auto& isolate: isolates) {
       isolate.value->unlink();
     }
-  }
-
-  kj::Own<WorkerStubChannel> loadIsolate(
-      kj::Maybe<kj::String> name, kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) {
-    KJ_IF_SOME(n, name) {
-      return isolates
-          .findOrCreate(n,
-              [&]() -> decltype(isolates)::Entry {
-        // This name isn't actually used in any maps nor is it ever revealed back to the app, but it
-        // may be used in error logs.
-        auto isolateName = kj::str(namespaceName, ':', n);
-
-        // On abort, remove the entry from this namespace's isolates map so
-        // subsequent loadIsolate() calls with the same name will create a fresh
-        // isolate.
-        kj::Function<void()> onAborted = [this, mapKey = kj::str(n)]() { removeIsolate(mapKey); };
-
-        return {.key = kj::mv(n),
-          .value = kj::rc<WorkerStubImpl>(
-              server, kj::mv(isolateName), kj::mv(onAborted), kj::mv(fetchSource))};
-      })
-          .addRef()
-          .toOwn();
-    } else {
-      auto isolateName = kj::str(namespaceName, ":dynamic:", randomUUID(server.entropySource));
-      auto stub =
-          kj::rc<WorkerStubImpl>(server, kj::mv(isolateName), kj::none, kj::mv(fetchSource));
-      // Unnamed workers have no entry in the isolates map, so the JS-side
-      // IoOwn would be the sole owner. Retain an extra ref so that GC of the
-      // JS handle during the getCode re-entry callback cannot destroy the
-      // object while its start() coroutine is still running. The extra ref
-      // is held in a task on the namespace (NOT on the WorkerStubImpl itself)
-      // so that when the task completes and drops the ref, the destruction
-      // does not re-enter a firing Event. The named-load path is safe because
-      // the isolates map already holds an additional kj::Rc.
-      auto selfRef = stub.addRef();
-      startupTasks.add(
-          stub->whenStartupDone().then([prevent = kj::mv(selfRef)]() { /* prevent dropped here */ },
-              [](kj::Exception&&) { /* startup failed; prevent dropped here */ }));
-      return kj::mv(stub).toOwn();
+    for (auto& child: namespaces) {
+      child.value->unlink();
     }
   }
 
-  void removeIsolate(kj::StringPtr name) {
-    // This is called by abortIsolate()
-    isolates.erase(name);
+  kj::Own<IoChannelFactory::WorkerLoaderChannel> forTransfer() override {
+    JSG_FAIL_REQUIRE(DOMDataCloneError, "This WorkerLoader cannot be delegated.");
+  }
+
+  kj::Own<IoChannelFactory::WorkerLoaderChannel> createNamespace(kj::String name) {
+    JSG_REQUIRE(mode == FACTORY, Error, "This binding is not a WorkerLoader factory.");
+    JSG_REQUIRE(name.size() > 0 && name.size() <= 256, TypeError,
+        "WorkerLoader namespace keys must contain between 1 and 256 bytes.");
+    // ponytail: linear scan of at most 16K prefixes; index them if loader admission slows down.
+    bool prefixRevoked = false;
+    for (auto& prefix: revokedNamespacePrefixes) {
+      if (name.startsWith(prefix)) {
+        prefixRevoked = true;
+        break;
+      }
+    }
+    JSG_REQUIRE(!rejectAllNamespaces && !revokedNamespaceKeys.contains(name) && !prefixRevoked,
+        Error, "WorkerLoader namespace has been revoked.");
+    auto& child = namespaces.findOrCreate(name, [&]() -> decltype(namespaces)::Entry {
+      JSG_REQUIRE(namespaces.size() < 1024, Error, "WorkerLoader namespace capacity exceeded.");
+      return {kj::mv(name), kj::rc<WorkerLoaderNamespace>(server, DELEGATED)};
+    });
+    return kj::refcounted<DelegatedChannel>(child.addRef(), DelegatedChannel::TRANSFER_ONCE);
+  }
+
+  void revokeNamespace(kj::StringPtr name) {
+    JSG_REQUIRE(mode == FACTORY, Error, "This binding is not a WorkerLoader factory.");
+    JSG_REQUIRE(name.size() > 0 && name.size() <= 256, TypeError,
+        "WorkerLoader namespace keys must contain between 1 and 256 bytes.");
+    if (!rejectAllNamespaces && !revokedNamespaceKeys.contains(name)) {
+      // ponytail: bounded process-lifetime tombstones; restart workerd if 16K revocations
+      // become common enough to need persistent epoch storage.
+      if (revokedNamespaceKeys.size() + revokedNamespacePrefixes.size() >= 16384) {
+        rejectAllNamespaces = true;
+        revokedNamespaceKeys.clear();
+        revokedNamespacePrefixes.clear();
+      } else {
+        revokedNamespaceKeys.insert(kj::str(name));
+      }
+    }
+    KJ_IF_SOME(child, namespaces.find(name)) {
+      child->revoked = true;
+      // Existing requests retain their stubs and may drain. The tombstone also prevents
+      // an already-admitted old request from recreating the same namespace after revocation.
+      child->isolates.clear();
+      namespaces.erase(name);
+    }
+  }
+
+  void revokeNamespacePrefix(kj::StringPtr prefix) {
+    JSG_REQUIRE(mode == FACTORY, Error, "This binding is not a WorkerLoader factory.");
+    JSG_REQUIRE(prefix.size() == 65 || prefix.size() == 82, TypeError,
+        "WorkerLoader namespace prefix is invalid.");
+    JSG_REQUIRE(prefix[64] == '/' && (prefix.size() == 65 || prefix[81] == '/'), TypeError,
+        "WorkerLoader namespace prefix is invalid.");
+    for (size_t i = 0; i < prefix.size() - 1; ++i) {
+      if (i == 64) continue;
+      JSG_REQUIRE((prefix[i] >= '0' && prefix[i] <= '9') || (prefix[i] >= 'a' && prefix[i] <= 'f'),
+          TypeError, "WorkerLoader namespace prefix is invalid.");
+    }
+    if (!rejectAllNamespaces && !revokedNamespacePrefixes.contains(prefix)) {
+      // ponytail: bounded process-lifetime tombstones; restart if 16K revocations are common.
+      if (revokedNamespacePrefixes.size() + revokedNamespaceKeys.size() >= 16384) {
+        rejectAllNamespaces = true;
+        revokedNamespacePrefixes.clear();
+        revokedNamespaceKeys.clear();
+      } else {
+        revokedNamespacePrefixes.insert(kj::str(prefix));
+      }
+    }
+    kj::Vector<kj::String> matching;
+    for (auto& entry: namespaces) {
+      if (entry.key.startsWith(prefix)) matching.add(kj::str(entry.key));
+    }
+    for (auto& key: matching) {
+      KJ_IF_SOME(child, namespaces.find(key)) {
+        child->revoked = true;
+        child->isolates.clear();
+      }
+      namespaces.erase(key);
+    }
+  }
+
+  kj::Own<WorkerStubChannel> loadIsolate(kj::Maybe<kj::String> name,
+      kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) override {
+    JSG_REQUIRE(mode != FACTORY, Error, "WorkerLoader factories cannot load Workers directly.");
+    JSG_REQUIRE(!revoked, Error, "WorkerLoader namespace has been revoked.");
+    kj::Rc<WorkerStubImpl> stub;
+    KJ_IF_SOME(n, name) {
+      JSG_REQUIRE(n.size() <= 1024, TypeError, "Dynamic Worker id exceeds 1024 bytes.");
+      // Reclaim before inserting: a findOrCreate callback must not mutate the same map.
+      if (isolates.find(n) == kj::none && isolates.size() >= 64) {
+        for (auto& candidate: isolates) {
+          if (candidate.value->canEvict()) {
+            isolates.erase(candidate.key);
+            break;
+          }
+        }
+        JSG_REQUIRE(isolates.size() < 64, Error, "WorkerLoader cache capacity exceeded.");
+      }
+      stub = isolates
+                 .findOrCreate(n, [&]() -> decltype(isolates)::Entry {
+        auto cacheKey = kj::str(n);
+        return {.key = kj::mv(n),
+          .value =
+              kj::rc<WorkerStubImpl>(server, kj::str("dynamic:", randomUUID(server.entropySource)),
+                  addWeakToThis(), kj::mv(cacheKey), kj::mv(fetchSource))};
+      }).addRef();
+    } else {
+      stub = kj::rc<WorkerStubImpl>(server, kj::str("dynamic:", randomUUID(server.entropySource)),
+          addWeakToThis(), kj::none, kj::mv(fetchSource));
+    }
+
+    // Keep both named and unnamed stubs alive through startup. Failure removes the named map
+    // entry, and GC or namespace revocation may otherwise release its last reference while the
+    // start coroutine is running. A server task also outlives a revoked namespace.
+    auto selfRef = stub.addRef();
+    server.tasks.add(
+        stub->whenStartupDone().then([prevent = kj::mv(selfRef)]() {}, [](kj::Exception&&) {}));
+    return IoContext::current().getDynamicWorkerLimiter()->wrap(kj::mv(stub).toOwn());
   }
 
  private:
   Server& server;
-  kj::String namespaceName;
+  Mode mode;
+  bool inheritTails;
+  bool revoked = false;
+  kj::HashMap<kj::String, kj::Rc<WorkerLoaderNamespace>> namespaces;
+  kj::HashSet<kj::String> revokedNamespaceKeys;
+  kj::HashSet<kj::String> revokedNamespacePrefixes;
+  bool rejectAllNamespaces = false;
+
+  class DelegatedChannel final: public IoChannelFactory::WorkerLoaderChannel {
+   public:
+    enum Transfer { TRANSFER_ONCE, NO_TRANSFER };
+    DelegatedChannel(kj::Rc<WorkerLoaderNamespace> owner, Transfer transfer)
+        : owner(kj::mv(owner)),
+          transfer(transfer) {}
+
+    kj::Own<WorkerStubChannel> loadIsolate(kj::Maybe<kj::String> name,
+        kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) override {
+      return owner->loadIsolate(kj::mv(name), kj::mv(fetchSource));
+    }
+
+    kj::Own<IoChannelFactory::WorkerLoaderChannel> forTransfer() override {
+      JSG_REQUIRE(transfer == TRANSFER_ONCE, DOMDataCloneError,
+          "This WorkerLoader cannot be delegated again.");
+      return kj::refcounted<DelegatedChannel>(owner.addRef(), NO_TRANSFER);
+    }
+
+   private:
+    kj::Rc<WorkerLoaderNamespace> owner;
+    Transfer transfer;
+  };
 
   class WorkerStubImpl;
   kj::HashMap<kj::String, kj::Rc<WorkerStubImpl>> isolates;
-
-  // Holds tasks that keep unnamed WorkerStubImpl instances alive while their
-  // start() coroutines are running. See the unnamed branch of loadIsolate().
-  kj::TaskSet startupTasks;
-
-  void taskFailed(kj::Exception&& exception) override {
-    // Startup failures are already handled by the WorkerStubImpl's
-    // startupTask (callers get the exception when they await the stub).
-    // Nothing to do here.
-  }
 
   class NullGlobalOutboundChannel final: public IoChannelFactory::SubrequestChannel {
    public:
@@ -5407,16 +6364,36 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
    public:
     WorkerStubImpl(Server& server,
         kj::String isolateName,
-        kj::Maybe<kj::Function<void()>> onAborted,
+        kj::WeakRc<WorkerLoaderNamespace> owner,
+        kj::Maybe<kj::String> cacheKey,
         kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource)
-        : onAborted(kj::mv(onAborted)),
-          startupTask(start(server, kj::mv(isolateName), kj::mv(fetchSource)).fork()),
+        : owner(kj::mv(owner)),
+          cacheKey(kj::mv(cacheKey)),
+          startupTask(start(server, kj::mv(isolateName), kj::mv(fetchSource))
+                  .catch_([this](kj::Exception&& exception) {
+                    onAbortIsolate();
+                    kj::throwRecoverableException(kj::mv(exception));
+                  })
+                  .fork()),
           cleanupTaskSet(server.tasks) {}
+
+    bool canEvict() const {
+      return service != kj::none && !isShared();
+    }
 
     // Returns a branch of the startup task promise. Used by the namespace to
     // hold an extra reference to unnamed stubs until startup completes.
     kj::Promise<void> whenStartupDone() {
       return startupTask.addBranch();
+    }
+
+    kj::Promise<kj::Array<byte>> takePythonSnapshot() override {
+      co_await startupTask.addBranch();
+      requireActiveNamespace();
+      auto snapshot = kj::mv(KJ_REQUIRE_NONNULL(
+          preparedPythonSnapshot, "Worker did not produce a prepared Python snapshot."));
+      preparedPythonSnapshot = kj::none;
+      co_return snapshot;
     }
 
     ~WorkerStubImpl() {
@@ -5431,7 +6408,10 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       // midst of destroying the `Server` and `cleanupTaskSet` may already be destroyed.
       if (!unlinked) {
         KJ_IF_SOME(s, service) {
-          cleanupTaskSet.add(kj::evalLater([service = kj::mv(s)]() mutable { service->unlink(); }));
+          // Server shutdown cancels this task set before unlinking its named services. Keep
+          // cleanup in an attachment so cancellation also breaks the dynamic service's cycles.
+          cleanupTaskSet.add(kj::evalLater([]() {}).attach(
+              kj::defer([service = kj::mv(s)]() mutable { service->unlink(); })));
         }
       }
     }
@@ -5445,37 +6425,112 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     kj::Own<IoChannelFactory::SubrequestChannel> getEntrypointResolved(
         kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits) override {
-      return kj::refcounted<SubrequestChannelImpl>(addRefToThis(), kj::mv(name), kj::mv(props));
+      // Request-time resolution applies the WorkerCode budget to every invocation; the
+      // entrypoint budget can only narrow it per dimension.
+      return kj::refcounted<SubrequestChannelImpl>(
+          addRefToThis(), kj::mv(name), kj::mv(props), validateEntrypointLimits(limits));
     }
 
     kj::Own<IoChannelFactory::ActorClassChannel> getActorClassResolved(
         kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits) override {
-      return kj::refcounted<ActorClassImpl>(addRefToThis(), kj::mv(name), kj::mv(props));
+      return kj::refcounted<ActorClassImpl>(
+          addRefToThis(), kj::mv(name), kj::mv(props), validateEntrypointLimits(limits));
     }
 
    private:
-    // Callback to remove the worker stub from the isolates map. None for
-    // unnamed dynamic isolates.
-    kj::Maybe<kj::Function<void()>> onAborted;
+    kj::WeakRc<WorkerLoaderNamespace> owner;
+    kj::Maybe<kj::String> cacheKey;
+
+    // Every loaded Worker has the shared per-isolate state backing Standard memory, startup,
+    // simultaneous-connection, condemnation, and watchdog enforcement. Request dimensions
+    // omitted by WorkerCode remain unlimited until an entrypoint narrows them.
+    kj::Maybe<kj::Rc<StandaloneIsolateLimitState>> limitState;
+    kj::Maybe<EffectiveResourceLimits> requestLimits;
 
     kj::Maybe<kj::Own<WorkerService>> service;  // null if still starting up
-    kj::ForkedPromise<void> startupTask;        // resolves when `service` is non-null
+    kj::Maybe<kj::Own<IoChannelFactory::HostContainerChannel>> hostContainer;
+    kj::Maybe<kj::Own<IoChannelFactory::SubrequestChannel>> containerOutbound;
+    kj::Maybe<kj::Array<byte>> preparedPythonSnapshot;
+    kj::ForkedPromise<void> startupTask;  // resolves when `service` is non-null
 
     kj::TaskSet& cleanupTaskSet;
     bool unlinked = false;
 
-    void onAbortIsolate() {
-      KJ_IF_SOME(cb, onAborted) {
-        auto callback = kj::mv(cb);
-        onAborted = kj::none;
-        callback();
+    // Validates the entrypoint limits DTO eagerly (range checks do not depend on startup).
+    kj::Maybe<EffectiveResourceLimits> validateEntrypointLimits(
+        const kj::Maybe<ResourceLimits>& limits) {
+      return limits.map([](const ResourceLimits& l) { return validateResourceLimits(l); });
+    }
+
+    // Resolves the invocation's request enforcer when the request starts (the WorkerCode
+    // limits are only known once the source has been fetched and validated). The WorkerCode
+    // budget applies to every invocation; a declared entrypoint budget can only narrow it.
+    kj::Maybe<kj::Own<LimitEnforcer>> newInvocationEnforcer(
+        const kj::Maybe<EffectiveResourceLimits>& entrypointLimits) {
+      KJ_IF_SOME(limits, entrypointLimits) {
+        auto effective = minEffectiveResourceLimits(KJ_ASSERT_NONNULL(requestLimits), limits);
+        return newRequestLimitEnforcer(kj::addRef(*KJ_ASSERT_NONNULL(limitState)), effective);
       }
+      KJ_IF_SOME(state, limitState) {
+        requireNotCondemned();
+        return newRequestLimitEnforcer(kj::addRef(*state), KJ_ASSERT_NONNULL(requestLimits));
+      }
+      return kj::none;
+    }
+
+    void requireNotCondemned() {
+      KJ_IF_SOME(state, limitState) {
+        if (state->isCondemned()) {
+          kj::throwRecoverableException(state->takeCondemnedException(
+              state->violation().orDefault(StandaloneLimitViolation::CPU)));
+        }
+      }
+    }
+
+    void onAbortIsolate() {
+      KJ_IF_SOME(ns, owner.tryGet()) {
+        KJ_IF_SOME(key, cacheKey) {
+          KJ_IF_SOME(current, ns.isolates.find(key)) {
+            // A retained, evicted stub must never remove its replacement's cache entry.
+            if (current.get() == this) ns.isolates.erase(key);
+          }
+        }
+      }
+    }
+
+    void requireActiveNamespace() {
+      KJ_IF_SOME(ns, owner.tryGet()) {
+        JSG_REQUIRE(!ns.revoked, Error, "WorkerLoader namespace has been revoked.");
+        return;
+      }
+      JSG_FAIL_REQUIRE(Error, "WorkerLoader namespace has been revoked.");
     }
 
     kj::Promise<void> start(Server& server,
         kj::String isolateName,
         kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) {
       auto source = co_await fetchSource();
+      requireActiveNamespace();
+      KJ_IF_SOME(ns, owner.tryGet()) {
+        JSG_REQUIRE(ns.mode != DELEGATED || source.hostContainer == kj::none, Error,
+            "Container attachment requires a host-owned loader.");
+      }
+      hostContainer = kj::mv(source.hostContainer);
+      containerOutbound = mapAddRef(source.globalOutbound);
+      // Every Dynamic Worker gets the fixed Standard isolate and simultaneous-connection
+      // limits. CPU and subrequest dimensions remain absent only when neither WorkerCode nor
+      // the selected entrypoint declared them.
+      limitState = kj::rc<StandaloneIsolateLimitState>();
+      KJ_ASSERT_NONNULL(limitState)->setEvictionCallback([this]() { onAbortIsolate(); });
+      KJ_IF_SOME(limits, source.limits) {
+        requestLimits = validateResourceLimits(limits);
+      } else {
+        requestLimits = EffectiveResourceLimits{};
+      }
+      KJ_IF_SOME(ns, owner.tryGet()) {
+        JSG_REQUIRE(ns.mode != DELEGATED || source.streamingTails.size() == 0, Error,
+            "Streaming tails are not supported by delegated WorkerLoaders.");
+      }
       co_await source.ensureAllResolved();
       static const kj::HashMap<kj::String, ActorConfig> EMPTY_ACTOR_CONFIGS;
 
@@ -5483,7 +6538,10 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       kj::Vector<FutureSubrequestChannel> subrequestChannels;
       kj::Vector<FutureActorClassChannel> actorClassChannels;
       kj::Vector<kj::Own<IoChannelFactory::RpcChannel>> rpcChannels;
-      source.env.rewriteCaps([&](kj::Own<Frankenvalue::CapTableEntry> entry) {
+      kj::Vector<FutureWorkerLoaderChannel> workerLoaderChannels;
+      kj::Vector<kj::Own<IoChannelFactory::HostFacetChannel>> hostFacetChannels;
+      kj::Vector<kj::Own<IoChannelFactory::HostExtensionChannel>> hostExtensionChannels;
+      auto rewriteEnvCap = [&](kj::Own<Frankenvalue::CapTableEntry> entry) {
         KJ_IF_SOME(channel, kj::tryDowncast<IoChannelFactory::SubrequestChannel>(*entry)) {
           uint channelNumber =
               subrequestChannels.size() + IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT;
@@ -5505,6 +6563,22 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           uint channelNumber = rpcChannels.size();
           rpcChannels.add(kj::addRef(channel));
           return kj::heap<IoChannelCapTableEntry>(IoChannelCapTableEntry::RPC, channelNumber);
+        } else KJ_IF_SOME(channel, kj::tryDowncast<IoChannelFactory::WorkerLoaderChannel>(*entry)) {
+          uint channelNumber = workerLoaderChannels.size();
+          workerLoaderChannels.add(FutureWorkerLoaderChannel{.capability = kj::addRef(channel)});
+          return kj::heap<IoChannelCapTableEntry>(
+              IoChannelCapTableEntry::WORKER_LOADER, channelNumber);
+        } else KJ_IF_SOME(channel, kj::tryDowncast<IoChannelFactory::HostFacetChannel>(*entry)) {
+          uint channelNumber = hostFacetChannels.size();
+          hostFacetChannels.add(kj::addRef(channel));
+          return kj::heap<IoChannelCapTableEntry>(
+              IoChannelCapTableEntry::HOST_FACETS, channelNumber);
+        } else KJ_IF_SOME(channel,
+            kj::tryDowncast<IoChannelFactory::HostExtensionChannel>(*entry)) {
+          uint channelNumber = hostExtensionChannels.size();
+          hostExtensionChannels.add(kj::addRef(channel));
+          return kj::heap<IoChannelCapTableEntry>(
+              IoChannelCapTableEntry::HOST_EXTENSION, channelNumber);
         } else {
           // Generally, it shouldn't be possible to get here, but just in case, let's at least
           // provide some sort of error, although it's a vague one.
@@ -5512,7 +6586,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
               "Dynamic 'env' contains one or more objects that are not supported for use in "
               "'env', although they would be supported in 'props'.");
         }
-      });
+      };
+      source.env.rewriteCaps(rewriteEnvCap);
+      source.privateEnv.rewriteCaps(rewriteEnvCap);
 
       WorkerDef def{
         .featureFlags = source.compatibilityFlags,
@@ -5520,6 +6596,11 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         .moduleFallback = kj::none,
         .localActorConfigs = EMPTY_ACTOR_CONFIGS,
         .isDynamic = true,
+        .pythonSnapshot = kj::mv(source.pythonSnapshot),
+        .pythonSnapshotReceiver = source.preparePython
+            ? kj::Maybe<kj::Function<void(kj::Array<byte>)>>(
+                  [this](kj::Array<byte> snapshot) { preparedPythonSnapshot = kj::mv(snapshot); })
+            : kj::none,
 
         // clang-format off
         .globalOutbound{
@@ -5528,9 +6609,16 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           .errorContext = kj::str("Worker's globalOutbound"),
         },
 
+        .cacheApiOutbound = source.cacheApiOutbound.map([](auto& channel) -> FutureSubrequestChannel {
+          return {.designator = kj::mv(channel), .errorContext = kj::str("Worker's cacheApiOutbound")};
+        }),
+
         .subrequestChannels = kj::mv(subrequestChannels),
         .actorClassChannels = kj::mv(actorClassChannels),
         .rpcChannels = kj::mv(rpcChannels),
+        .workerLoaderChannels = kj::mv(workerLoaderChannels),
+        .hostFacetChannels = kj::mv(hostFacetChannels),
+        .hostExtensionChannels = kj::mv(hostExtensionChannels),
 
         .tails = KJ_MAP(tail, source.tails) -> FutureSubrequestChannel {
           return {
@@ -5545,9 +6633,35 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           };
         },
 
-        .compileBindings = [env = kj::mv(source.env)](
-            jsg::Lock& js, const Worker::Api& api, v8::Local<v8::Object> target) mutable {
+        .compileBindings = [env = kj::mv(source.env), privateEnv = kj::mv(source.privateEnv),
+                               hostPolicy = source.hostPolicy](jsg::Lock& js, const Worker::Api& api,
+                               v8::Local<v8::Object> target) mutable
+            -> kj::Maybe<jsg::V8Ref<v8::Function>> {
+          if (hostPolicy) {
+            env.populateJsObject(js, jsg::JsObject(target));
+            auto privateBindings = v8::Object::New(js.v8Isolate);
+            privateEnv.populateJsObject(js, jsg::JsObject(privateBindings));
+            kj::Maybe<jsg::JsObject> maybeModule;
+            try {
+              maybeModule = js.resolveInternalModule("cloudflare-internal:open-compute-host-policy");
+            } catch (const kj::Exception&) {
+              JSG_FAIL_REQUIRE(TypeError, "Host policy module is missing from configuration.");
+            }
+            auto module = JSG_REQUIRE_NONNULL(maybeModule, TypeError,
+                "Host policy module is missing from configuration.");
+            auto factory = js.v8Get(module, "default");
+            JSG_REQUIRE(factory->IsFunction(), TypeError, "Host policy factory must be a function.");
+            v8::Local<v8::Value> args[] = {target, privateBindings};
+            auto policy = jsg::check(factory.As<v8::Function>()->Call(
+                js.v8Isolate->GetCurrentContext(), module, 2, args));
+            JSG_REQUIRE(policy->IsFunction(), TypeError,
+                "Host policy factory must return an export policy.");
+            return js.v8Ref(policy.As<v8::Function>());
+          }
+          JSG_REQUIRE(privateEnv.empty(), TypeError,
+              "Private WorkerCode bindings require the configured host policy.");
           env.populateJsObject(js, jsg::JsObject(target));
+          return kj::none;
         },
 
         // Note here that we always keep the ownContent from the source, even if
@@ -5556,6 +6670,10 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         // ownership issues. For the downstream use, however, we need to be careful
         // to not copy the ownContent if it is an RPC response.
         .maybeOwnedSourceCode = kj::mv(source.ownContent),
+        .isolateLimitState = limitState.map([](kj::Rc<StandaloneIsolateLimitState>& state) {
+          return kj::addRef(*state);
+        }),
+        .requestLimits = KJ_ASSERT_NONNULL(requestLimits),
         // The callback is owned by the WorkerService, which is owned by `this`, so a raw
         // pointer is safe.
         .abortIsolateCallback = kj::Function<void()>([this]() { onAbortIsolate(); }),
@@ -5564,8 +6682,20 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
       DynamicErrorReporter errorReporter;
 
-      auto service = co_await server.makeWorkerImpl(isolateName, kj::mv(def), {}, errorReporter);
+      auto service = co_await server.makeWorkerImpl(
+          isolateName, kj::mv(def), server.extensions, errorReporter);
       errorReporter.throwIfErrors();
+
+      KJ_IF_SOME(ns, owner.tryGet()) {
+        service->setInheritDynamicWorkerTails(ns.inheritTails);
+      }
+      service->setDynamicOwner([self = addWeakToThis()]() -> kj::Own<WorkerStubChannel> {
+        KJ_IF_SOME(stub, self.tryGet()) {
+          stub.requireActiveNamespace();
+          return stub.addRefToThis().toOwn();
+        }
+        JSG_FAIL_REQUIRE(Error, "Dynamic Worker is no longer available.");
+      });
 
       service->link(errorReporter);
       service->linkActorNamespaces(errorReporter);
@@ -5576,14 +6706,18 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     class SubrequestChannelImpl final: public IoChannelFactory::SubrequestChannel {
      public:
-      SubrequestChannelImpl(
-          kj::Rc<WorkerStubImpl> isolate, kj::Maybe<kj::String> entrypointName, Frankenvalue props)
+      SubrequestChannelImpl(kj::Rc<WorkerStubImpl> isolate,
+          kj::Maybe<kj::String> entrypointName,
+          Frankenvalue props,
+          kj::Maybe<EffectiveResourceLimits> entrypointLimits)
           : isolate(kj::mv(isolate)),
             entrypointName(kj::mv(entrypointName)),
-            props(kj::mv(props)) {}
+            props(kj::mv(props)),
+            entrypointLimits(entrypointLimits) {}
 
       kj::Own<WorkerInterface> startRequest(
           IoChannelFactory::SubrequestMetadata metadata) override {
+        isolate->requireActiveNamespace();
         if (isolate->service == kj::none) {
           // Capture a refcounted reference rather than a raw `this` pointer so that the
           // SubrequestChannelImpl is kept alive until the startup task resolves, even if the
@@ -5610,10 +6744,14 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       kj::Rc<WorkerStubImpl> isolate;
       kj::Maybe<kj::String> entrypointName;
       Frankenvalue props;  // moved away when `entrypointService` is initialized
+      kj::Maybe<EffectiveResourceLimits> entrypointLimits;
 
       kj::Maybe<kj::Own<Service>> entrypointService;
 
       kj::Own<WorkerInterface> startRequestImpl(IoChannelFactory::SubrequestMetadata metadata) {
+        // One enforcer per invocation, created here so concurrent invocations never share
+        // counters. kj::none for unlimited dynamic workers.
+        auto enforcer = isolate->newInvocationEnforcer(entrypointLimits);
         auto& service = KJ_ASSERT_NONNULL(isolate->service);
         if (entrypointService == kj::none) {
           entrypointService = service->getEntrypoint(entrypointName, kj::mv(props));
@@ -5629,6 +6767,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           // because it was a temporary expression), the SubrequestChannelImpl is destroyed,
           // the WorkerStubImpl refcount drops to zero, unlink() clears the WorkerService's
           // LinkedIoChannels, and the child worker's IoContext crashes accessing them.
+          KJ_IF_SOME(e, enforcer) {
+            return ep->startRequest(kj::mv(metadata), kj::mv(e)).attach(kj::addRef(*this));
+          }
           return ep->startRequest(kj::mv(metadata)).attach(kj::addRef(*this));
         } else {
           KJ_IF_SOME(en, entrypointName) {
@@ -5642,11 +6783,15 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     class ActorClassImpl final: public ActorClass {
      public:
-      ActorClassImpl(
-          kj::Rc<WorkerStubImpl> isolate, kj::Maybe<kj::String> entrypointName, Frankenvalue props)
+      ActorClassImpl(kj::Rc<WorkerStubImpl> isolate,
+          kj::Maybe<kj::String> entrypointName,
+          Frankenvalue props,
+          kj::Maybe<EffectiveResourceLimits> entrypointLimits)
           : isolate(kj::mv(isolate)),
+            limiter(IoContext::current().getDynamicWorkerLimiter()),
             entrypointName(kj::mv(entrypointName)),
-            props(kj::mv(props)) {}
+            props(kj::mv(props)),
+            entrypointLimits(entrypointLimits) {}
 
       void requireAllowsTransfer() override {
         throwDynamicEntrypointTransferError();
@@ -5658,6 +6803,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       }
 
       kj::Maybe<kj::Promise<void>> whenReady() override {
+        isolate->requireActiveNamespace();
         if (inner != kj::none) return kj::none;
 
         KJ_IF_SOME(service, isolate->service) {
@@ -5684,21 +6830,51 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           kj::Maybe<kj::Own<Worker::Actor::HibernationManager>> manager,
           kj::Maybe<rpc::Container::Client> container,
           jsg::Dict<kj::String> containerImages,
-          kj::Maybe<Worker::Actor::FacetManager&> facetManager) override {
+          kj::Maybe<Worker::Actor::FacetManager&> facetManager,
+          kj::Maybe<kj::Own<Worker::Actor::WaitUntilTaskTracker>> waitUntilTaskTracker) override {
+        isolate->requireActiveNamespace();
+        KJ_IF_SOME(grant, isolate->hostContainer) {
+          if (entrypointName != kj::none &&
+              KJ_ASSERT_NONNULL(entrypointName) == grant->getClassName()) {
+            JSG_REQUIRE(
+                container == kj::none, Error, "Container attachment is already configured.");
+            auto attachment =
+                grant->attach(JSG_REQUIRE_NONNULL(facetManager, Error,
+                                  "Container attachment requires a host-owned tenant facet."),
+                    kj::addRef(*JSG_REQUIRE_NONNULL(isolate->containerOutbound, Error,
+                        "Container attachment requires the tenant outbound capability.")));
+            container = kj::mv(attachment.client);
+            containerImages = grant->getImages();
+            KJ_ASSERT_NONNULL(facetManager)
+                .setHostContainerEgressRegistrar(kj::mv(attachment.egress));
+          }
+        }
         return getInner().newActor(tracker, kj::mv(actorId), kj::mv(makeActorCache),
             kj::mv(makeStorage), kj::mv(loopback), kj::mv(manager), kj::mv(container),
-            kj::mv(containerImages), facetManager);
+            kj::mv(containerImages), facetManager, kj::mv(waitUntilTaskTracker));
       }
 
       kj::Own<WorkerInterface> startRequest(
           IoChannelFactory::SubrequestMetadata metadata, kj::Own<Worker::Actor> actor) override {
-        return getInner().startRequest(kj::mv(metadata), kj::mv(actor));
+        isolate->requireActiveNamespace();
+        auto lease = limiter->acquire(isolate.get());
+        // One enforcer per invocation; kj::none for unlimited dynamic workers.
+        KJ_IF_SOME(enforcer, isolate->newInvocationEnforcer(entrypointLimits)) {
+          return getInner()
+              .startRequest(kj::mv(metadata), kj::mv(actor), kj::mv(enforcer))
+              .attach(kj::addRef(*this), kj::mv(lease));
+        }
+        return getInner()
+            .startRequest(kj::mv(metadata), kj::mv(actor))
+            .attach(kj::addRef(*this), kj::mv(lease));
       }
 
      private:
       kj::Rc<WorkerStubImpl> isolate;
+      kj::Rc<DynamicWorkerLimiter> limiter;
       kj::Maybe<kj::String> entrypointName;
       Frankenvalue props;  // moved away when `inner` is initialized
+      kj::Maybe<EffectiveResourceLimits> entrypointLimits;
 
       kj::Maybe<kj::Own<ActorClass>> inner;
 
@@ -5727,6 +6903,80 @@ kj::Own<WorkerStubChannel> Server::WorkerService::loadIsolate(uint loaderChannel
   KJ_REQUIRE(loaderChannel < channels.workerLoaders.size(), "invalid worker loader channel number");
 
   return channels.workerLoaders[loaderChannel]->loadIsolate(kj::mv(name), kj::mv(fetchSource));
+}
+
+kj::Own<IoChannelFactory::WorkerLoaderChannel> Server::WorkerService::getWorkerLoaderChannel(
+    uint channel) {
+  auto& channels =
+      KJ_REQUIRE_NONNULL(ioChannels.tryGet<LinkedIoChannels>(), "link() has not been called");
+  KJ_REQUIRE(channel < channels.workerLoaders.size(), "invalid worker loader channel number");
+  return kj::addRef(*channels.workerLoaders[channel]);
+}
+
+kj::Own<IoChannelFactory::SubrequestChannel> Server::WorkerService::wrapWorkerLoaderEntrypoint(
+    uint factoryChannel,
+    kj::Own<SubrequestChannel> entrypoint,
+    kj::Array<kj::Own<SubrequestChannel>> tails) {
+  auto channel = getWorkerLoaderChannel(factoryChannel);
+  auto& factory = JSG_REQUIRE_NONNULL(kj::tryDowncast<WorkerLoaderNamespace>(*channel), Error,
+      "This binding is not a WorkerLoader factory.");
+  JSG_REQUIRE(factory.isFactory(), Error, "This binding is not a WorkerLoader factory.");
+
+  class ObservedEntrypoint final: public SubrequestChannel {
+   public:
+    ObservedEntrypoint(
+        kj::Own<SubrequestChannel> inner, kj::Array<kj::Own<SubrequestChannel>> tails)
+        : inner(kj::mv(inner)),
+          tails(kj::mv(tails)) {}
+
+    kj::Own<WorkerInterface> startRequest(SubrequestMetadata metadata) override {
+      metadata.dynamicWorkerTails = KJ_MAP(tail, tails) { return kj::addRef(*tail); };
+      return inner->startRequest(kj::mv(metadata)).attach(kj::addRef(*this));
+    }
+
+    void requireAllowsTransfer() override {
+      throwDynamicEntrypointTransferError();
+    }
+
+    kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> getTokenMaybeSync(
+        ChannelTokenUsage usage) override {
+      throwDynamicEntrypointTransferError();
+    }
+
+   private:
+    kj::Own<SubrequestChannel> inner;
+    kj::Array<kj::Own<SubrequestChannel>> tails;
+  };
+
+  return kj::refcounted<ObservedEntrypoint>(kj::mv(entrypoint), kj::mv(tails));
+}
+
+kj::Own<IoChannelFactory::WorkerLoaderChannel> Server::WorkerService::createWorkerLoaderNamespace(
+    uint factoryChannel, kj::String name) {
+  auto channel = getWorkerLoaderChannel(factoryChannel);
+  KJ_IF_SOME(factory, kj::tryDowncast<WorkerLoaderNamespace>(*channel)) {
+    return factory.createNamespace(kj::mv(name));
+  }
+  JSG_FAIL_REQUIRE(Error, "This binding is not a WorkerLoader factory.");
+}
+
+void Server::WorkerService::revokeWorkerLoaderNamespace(uint factoryChannel, kj::String name) {
+  auto channel = getWorkerLoaderChannel(factoryChannel);
+  KJ_IF_SOME(factory, kj::tryDowncast<WorkerLoaderNamespace>(*channel)) {
+    factory.revokeNamespace(name);
+    return;
+  }
+  JSG_FAIL_REQUIRE(Error, "This binding is not a WorkerLoader factory.");
+}
+
+void Server::WorkerService::revokeWorkerLoaderNamespacePrefix(
+    uint factoryChannel, kj::String prefix) {
+  auto channel = getWorkerLoaderChannel(factoryChannel);
+  KJ_IF_SOME(factory, kj::tryDowncast<WorkerLoaderNamespace>(*channel)) {
+    factory.revokeNamespacePrefix(prefix);
+    return;
+  }
+  JSG_FAIL_REQUIRE(Error, "This binding is not a WorkerLoader factory.");
 }
 
 static MainModuleIsPython isPythonMainModule(config::Worker::Reader conf) {
@@ -5781,14 +7031,15 @@ kj::Promise<kj::Own<Server::Service>> Server::makeWorker(kj::StringPtr name,
   kj::Vector<FutureActorClassChannel> actorClassChannels;
   kj::Vector<FutureWorkerLoaderChannel> workerLoaderChannels;
   bool hasWorkerdDebugPortBinding = false;
+  bool hasHostExtensionFactoryBinding = false;
 
   auto confBindings = conf.getBindings();
   kj::Vector<WorkerdApi::Global> globals(confBindings.size());
   for (auto binding: confBindings) {
     KJ_IF_SOME(global,
         createBinding(name, conf, binding, errorReporter, subrequestChannels, actorChannels,
-            actorClassChannels, workerLoaderChannels, hasWorkerdDebugPortBinding, actorConfigs,
-            experimental)) {
+            actorClassChannels, workerLoaderChannels, hasWorkerdDebugPortBinding,
+            hasHostExtensionFactoryBinding, actorConfigs, experimental)) {
       globals.add(kj::mv(global));
     }
   }
@@ -5849,6 +7100,7 @@ kj::Promise<kj::Own<Server::Service>> Server::makeWorker(kj::StringPtr name,
     .actorClassChannels = kj::mv(actorClassChannels),
     .workerLoaderChannels = kj::mv(workerLoaderChannels),
     .hasWorkerdDebugPortBinding = hasWorkerdDebugPortBinding,
+    .hasHostExtensionFactoryBinding = hasHostExtensionFactoryBinding,
 
     // clang-format off
     .tails = KJ_MAP(tail, conf.getTails()) -> FutureSubrequestChannel {
@@ -5869,8 +7121,10 @@ kj::Promise<kj::Own<Server::Service>> Server::makeWorker(kj::StringPtr name,
     .containerEngineConf = conf.getContainerEngine(),
 
     .compileBindings = [globals = kj::mv(globals)](
-        jsg::Lock& lock, const Worker::Api& api, v8::Local<v8::Object> target) {
-      return WorkerdApi::from(api).compileGlobals(lock, globals, target, 1);
+        jsg::Lock& lock, const Worker::Api& api, v8::Local<v8::Object> target)
+        -> kj::Maybe<jsg::V8Ref<v8::Function>> {
+      WorkerdApi::from(api).compileGlobals(lock, globals, target, 1);
+      return kj::none;
     },
     // clang-format on
 
@@ -5903,7 +7157,16 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
 
   auto jsgobserver = kj::atomicRefcounted<JsgIsolateObserver>();
   auto observer = kj::atomicRefcounted<IsolateObserver>();
-  auto limitEnforcer = kj::refcounted<NullIsolateLimitEnforcer>();
+  // Dynamic workers run under the standalone Standard isolate enforcer (memory + startup CPU);
+  // static platform workers keep the unlimited enforcer.
+  kj::Own<IsolateLimitEnforcer> limitEnforcer;
+  KJ_IF_SOME(state, def.isolateLimitState) {
+    limitEnforcer = kj::refcounted<StandaloneIsolateLimitEnforcer>(kj::addRef(*state),
+        StandaloneLimitWatchdog::defaultInstance(),
+        def.pythonSnapshotReceiver != kj::none ? 30 * kj::SECONDS : STANDARD_STARTUP_CPU_LIMIT);
+  } else {
+    limitEnforcer = kj::refcounted<NullIsolateLimitEnforcer>();
+  }
 
   // Create the FsMap that will be used to map known file system
   // roots to configurable locations.
@@ -6012,7 +7275,7 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
               jsg::Lock& js, kj::StringPtr specifier, kj::Maybe<kj::String> referrer,
               jsg::CompilationObserver& observer, jsg::ModuleRegistry::ResolveMethod method,
               kj::Maybe<kj::StringPtr> rawSpecifier) mutable
-          -> kj::Maybe<kj::OneOf<kj::String, jsg::ModuleRegistry::ModuleInfo>> {
+              -> kj::Maybe<kj::OneOf<kj::String, jsg::ModuleRegistry::ModuleInfo>> {
         kj::HashMap<kj::StringPtr, kj::StringPtr> attributes;
         KJ_IF_SOME(moduleOrRedirect,
             client->tryResolve(workerd::fallback::Version::V1,
@@ -6044,6 +7307,17 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
 
   using ArtifactBundler = workerd::api::pyodide::ArtifactBundler;
   auto artifactBundler = ArtifactBundler::makeDisabledBundler();
+  kj::Maybe<ArtifactBundler::State&> preparingArtifacts;
+  if (def.pythonSnapshotReceiver != kj::none) {
+    KJ_REQUIRE(def.pythonSnapshot == kj::none);
+    artifactBundler = kj::heap<ArtifactBundler::State>(kj::none, true, false);
+    preparingArtifacts = *artifactBundler;
+  }
+  KJ_IF_SOME(snapshot, def.pythonSnapshot) {
+    // A prepared deployment must pass the official dedicated-snapshot validation. Public
+    // Dynamic Workers continue to use their separate baseline/no-snapshot path and limits.
+    artifactBundler = kj::heap<ArtifactBundler::State>(kj::mv(snapshot), false, false);
+  }
 
   auto script = isolate->newScript(name, def.source, IsolateObserver::StartType::COLD,
       SpanParent(nullptr), workerFs.attach(kj::mv(def.maybeOwnedSourceCode)), false, errorReporter,
@@ -6063,6 +7337,17 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
   auto worker = kj::atomicRefcounted<Worker>(kj::mv(script), kj::atomicRefcounted<WorkerObserver>(),
       kj::mv(compileBindings), IsolateObserver::StartType::COLD, SpanParent(nullptr),
       Worker::Lock::TakeSynchronously(kj::none), errorReporter);
+
+  KJ_IF_SOME(receiver, def.pythonSnapshotReceiver) {
+    // Preserve startup/import errors collected by the caller's ErrorReporter. A missing result
+    // still fails closed when takePythonSnapshot() runs after successful startup.
+    KJ_IF_SOME(result, KJ_REQUIRE_NONNULL(preparingArtifacts).storedSnapshot) {
+      KJ_REQUIRE(result.snapshotType == "dedicated"_kj && result.snapshot.size() >= 16 &&
+              result.snapshot.size() <= 128 * 1024 * 1024,
+          "Python preparation produced an invalid snapshot.");
+      receiver(kj::mv(result.snapshot));
+    }
+  }
 
   uint totalActorChannels = 0;
 
@@ -6155,6 +7440,9 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
   // extracted beforehand.
   auto abortIsolateCallback = kj::mv(def.abortIsolateCallback);
   auto accessBlobHeaderName = kj::mv(def.accessBlobHeaderName);
+  auto workerServiceLimitState = def.isolateLimitState.map(
+      [](kj::Rc<StandaloneIsolateLimitState>& state) { return kj::addRef(*state); });
+  auto workerServiceRequestLimits = def.requestLimits;
   auto containerEngineConf = def.containerEngineConf;
   bool isDynamic = def.isDynamic;
   auto& localActorConfigs = def.localActorConfigs;
@@ -6181,7 +7469,14 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
         loopbackEntrypointCount + workerService.hasDefaultEntrypoint() +
         (hasAccessBinding ? 1 : 0));
 
+    bool enforceConnections = def.isDynamic;
+
     auto globalService = kj::mv(def.globalOutbound).lookup(*this);
+    if (enforceConnections) {
+      // Track the invocation's simultaneous outbound connections (Standard limit: 6, queued
+      // beyond that) on the global outbound, including fetch() traffic.
+      globalService = newConnectionAccountingChannel(kj::mv(globalService));
+    }
 
     // Bind both "next" and "null" to the global outbound. (The difference between these is a
     // legacy artifact that no one should be depending on.)
@@ -6190,7 +7485,12 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
     services.add(kj::mv(globalService));
 
     for (auto& channel: def.subrequestChannels) {
-      services.add(kj::mv(channel).lookup(*this));
+      auto resolved = kj::mv(channel).lookup(*this);
+      if (enforceConnections) {
+        // Env capabilities (service bindings) can also open tunneled connections.
+        resolved = newConnectionAccountingChannel(kj::mv(resolved));
+      }
+      services.add(kj::mv(resolved));
     }
 
     // Link the ctx.exports self-referential channels. Note that it's important these are added
@@ -6309,21 +7609,48 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
     result.tails = KJ_MAP(tail, def.tails) { return kj::mv(tail).lookup(*this); };
 
     result.streamingTails = KJ_MAP(tail, def.streamingTails) { return kj::mv(tail).lookup(*this); };
+    result.hostFacets = def.hostFacetChannels.releaseAsArray();
+    result.hostExtensions = def.hostExtensionChannels.releaseAsArray();
 
-    result.workerLoaders = KJ_MAP(il, def.workerLoaderChannels) {
-      KJ_IF_SOME(id, il.id) {
-        return workerLoaderNamespaces
-            .findOrCreate(id, [&]() -> decltype(workerLoaderNamespaces)::Entry {
-          return {
-            .key = kj::mv(id),
-            .value = kj::rc<WorkerLoaderNamespace>(*this, kj::mv(il.name)),
-          };
-        }).addRef();
+    if (def.hasHostExtensionFactoryBinding) {
+      KJ_IF_SOME(broker, hostExtensionBroker) {
+        result.hostExtensionBroker = *broker;
       } else {
-        return anonymousWorkerLoaderNamespaces
-            .add(kj::rc<WorkerLoaderNamespace>(*this, kj::mv(il.name)))
-            .addRef();
+        errorReporter.addError(
+            kj::str("Host extension factory binding requires --host-extension-fd."));
       }
+    }
+
+    result.workerLoaders =
+        KJ_MAP(il, def.workerLoaderChannels) -> kj::Own<IoChannelFactory::WorkerLoaderChannel> {
+      kj::Own<IoChannelFactory::WorkerLoaderChannel> loader;
+      KJ_IF_SOME(capability, il.capability) {
+        loader = kj::mv(capability);
+      } else {
+        auto mode = il.factory ? WorkerLoaderNamespace::FACTORY : WorkerLoaderNamespace::LOADER;
+        KJ_IF_SOME(id, il.id) {
+          auto& ns = workerLoaderNamespaces.findOrCreate(
+              id, [&]() -> decltype(workerLoaderNamespaces)::Entry {
+            return {.key = kj::mv(id),
+              .value = kj::rc<WorkerLoaderNamespace>(*this, mode, il.inheritTails)};
+          });
+          if (!ns->matches(mode, il.inheritTails)) {
+            errorReporter.addError(
+                kj::str("Shared WorkerLoader bindings must use the same factory and tail policy."));
+          }
+          loader = ns.addRef().toOwn();
+        } else {
+          loader = anonymousWorkerLoaderNamespaces
+                       .add(kj::rc<WorkerLoaderNamespace>(*this, mode, il.inheritTails))
+                       .addRef()
+                       .toOwn();
+        }
+      }
+
+      if (def.isDynamic) {
+        loader = newResourceLimitedWorkerLoaderChannel(kj::mv(loader), def.requestLimits);
+      }
+      return kj::mv(loader);
     };
 
     if (def.hasWorkerdDebugPortBinding) {
@@ -6360,7 +7687,8 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
           kj::mv(errorReporter.workflowClasses), kj::mv(linkCallback),
           KJ_BIND_METHOD(*this, abortAllActors), KJ_BIND_METHOD(*this, deleteAllActors),
           kj::mv(dockerPath), kj::mv(containerEgressInterceptorImage), actorStorageIsLocalDisk,
-          isDynamic, kj::mv(abortIsolateCallback), kj::mv(accessBlobHeaderName));
+          isDynamic, kj::mv(workerServiceLimitState), workerServiceRequestLimits,
+          kj::mv(abortIsolateCallback), kj::mv(accessBlobHeaderName));
   result->initActorNamespaces(localActorConfigs, actorNamespacesByUniqueKey, network);
   co_return result;
 }
@@ -6935,9 +8263,9 @@ class Server::TcpListener final: public kj::Refcounted {
       auto response = kj::heap<ResponseWrapper>();
       kj::HttpHeaders headers(headerTable);
       owner.tasks.add(req->connect(authority, headers, *stream.stream, *response, {})
-                          .attach(kj::mv(stream.stream), kj::mv(response))
-                          .attach(kj::mv(req))
-                          .catch_([](kj::Exception&& e) {
+              .attach(kj::mv(stream.stream), kj::mv(response))
+              .attach(kj::mv(req))
+              .catch_([](kj::Exception&& e) {
         if (e.getType() != kj::Exception::Type::DISCONNECTED) {
           KJ_LOG(ERROR, "TCP connect() handler threw", e);
         }
@@ -7178,9 +8506,9 @@ class Server::UdpListener final: public kj::Refcounted {
     auto worker = service->startRequest(kj::mv(metadata));
     auto event = kj::heap<api::UdpConnectCustomEvent>(kj::str(addrStr), *flow);
     owner.tasks.add(worker->customEvent(kj::mv(event))
-                        .ignoreResult()
-                        .attach(kj::mv(worker), kj::mv(flow))
-                        .catch_([](kj::Exception&& e) {
+            .ignoreResult()
+            .attach(kj::mv(worker), kj::mv(flow))
+            .catch_([](kj::Exception&& e) {
       if (e.getType() != kj::Exception::Type::DISCONNECTED) {
         KJ_LOG(ERROR, "UDP connect() handler threw", e);
       }
@@ -7388,7 +8716,7 @@ kj::Promise<void> Server::run(
   // We should have registered all headers synchronously. This is important because we want to
   // be able to start handling requests as soon as the services are available, even if some other
   // services take longer to get ready.
-  auto ownHeaderTable = headerTableBuilder.build();
+  globalContext->ownHeaderTable = headerTableBuilder.build();
 
   co_await listenPromise.exclusiveJoin(kj::mv(fatalPromise));
 
@@ -7667,10 +8995,12 @@ kj::Promise<void> Server::startServices(jsg::V8System& v8System,
     inspectorIsolateRegistrar = kj::mv(registrar);
   }
 
+  extensions = config.getExtensions();
+
   // Second pass: Build services.
   for (auto serviceConf: config.getServices()) {
     kj::StringPtr name = serviceConf.getName();
-    auto service = co_await makeService(serviceConf, headerTableBuilder, config.getExtensions());
+    auto service = co_await makeService(serviceConf, headerTableBuilder, extensions);
 
     services.upsert(kj::str(name), kj::mv(service), [&](auto&&...) {
       reportConfigError(kj::str("Config defines multiple services named \"", name, "\"."));
@@ -8181,7 +9511,7 @@ kj::Promise<bool> Server::test(jsg::V8System& v8System,
           /* forTest = */ true)
           .eagerlyEvaluate([](kj::Exception&& e) noexcept { kj::throwFatalException(kj::mv(e)); });
 
-  auto ownHeaderTable = headerTableBuilder.build();
+  globalContext->ownHeaderTable = headerTableBuilder.build();
 
   // TODO(someday): If the inspector is enabled, pause and wait for an inspector connection before
   //   proceeding?

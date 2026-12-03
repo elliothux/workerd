@@ -179,6 +179,14 @@ fn run_command(
                 process,
             )
         }
+        args::Command::CompatibilityCatalog => {
+            print!("{}", ffi::compatibility_catalog()?);
+            Ok(0)
+        }
+        args::Command::ContainerProtocolVersion => {
+            println!("open-compute-container-protocol-v4");
+            Ok(0)
+        }
         args::Command::PyodideLock => {
             println!("{}", ffi::pyodide_lock()?);
             Ok(0)
@@ -440,6 +448,7 @@ fn serve_options<T: CommandFactory>(
             .collect(),
         socket_fd_overrides,
         control_fd: serve.control_fd.into(),
+        host_extension_fd: serve.host_extension_fd.into(),
         debug_port: serve.debug_port.into(),
     };
     (options, inherited)
@@ -453,6 +462,8 @@ impl args::Main {
             args::Command::Compile { .. } => "compile",
             args::Command::Fuzzilli { .. } => "fuzzilli",
             args::Command::Test { .. } => "test",
+            args::Command::CompatibilityCatalog => "compatibility-catalog",
+            args::Command::ContainerProtocolVersion => "container-protocol-version",
             args::Command::PyodideLock => "pyodide-lock",
             args::Command::MakePyodideBaselineSnapshot { .. } => "make-pyodide-baseline-snapshot",
         }

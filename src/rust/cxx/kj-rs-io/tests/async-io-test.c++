@@ -277,6 +277,24 @@ KJ_TEST("acceptAuthenticated reports LocalPeerIdentity credentials on unix socke
 
   unlink(path.cStr());
 }
+
+KJ_TEST("acceptAuthenticated survives a unix peer that disconnects before accept") {
+  // macOS reports ENOTCONN for LOCAL_PEERCRED once the peer has closed. The accept must still
+  // succeed, with unknown credentials, instead of throwing out of the listener loop.
+  auto io = setupTokioAsyncIo();
+  auto &ws = io.getWaitScope();
+
+  auto path = kj::str("/tmp/kj-rs-io-auth-gone-test-", getpid(), ".sock");
+  auto addr = parseNow(io, kj::str("unix:", path));
+
+  auto listener = addr->listen();
+  { auto client = addr->connect().wait(ws); }
+  auto server = listener->acceptAuthenticated().wait(ws);
+
+  KJ_ASSERT_NONNULL(kj::tryDowncast<kj::LocalPeerIdentity>(*server.peerIdentity));
+
+  unlink(path.cStr());
+}
 #endif
 
 KJ_TEST("sockname/peername/raw handle passthrough") {
@@ -1164,13 +1182,15 @@ KJ_TEST("parseAddress of an unresolvable host fails with a getaddrinfo exception
   auto io = setupTokioAsyncIo();
   auto &ws = io.getWaitScope();
 
-  // RFC 6761 reserves .invalid: resolvers must answer NXDOMAIN without asking upstream.
+  // An overlong label makes getaddrinfo fail even when local DNS rewrites .invalid.
   auto exception = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
-    boundedBy(io, io.getNetwork().parseAddress("nonexistent.invalid:80"), 30 * kj::SECONDS,
-        "DNS failure to be reported")
+    boundedBy(io,
+        io.getNetwork().parseAddress(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.invalid:80"),
+        30 * kj::SECONDS, "DNS failure to be reported")
         .wait(ws);
   }),
-      "nonexistent.invalid unexpectedly resolved");
+      "overlong DNS label unexpectedly resolved");
   KJ_EXPECT(exception.getDescription().contains("getaddrinfo"), exception.getDescription());
 }
 

@@ -58,7 +58,8 @@
 //! workerd uses them: `restrictPeers` (KJ's own policy), `connectAuthenticated` /
 //! `acceptAuthenticated` identities, unix peer credentials, `whenWriteDisconnected` (at one
 //! extra descriptor per stream; stream.rs), `getSockaddr`, `wrapListenSocketFd` with KJ's fd
-//! flags, `onSignal`, `getaddrinfo` with KJ's hints and service names, `unix:` and
+//! flags, Unix `SCM_RIGHTS` descriptor receiving for host extensions, `onSignal`, `getaddrinfo`
+//! with KJ's hints and service names, `unix:` and
 //! `unix-abstract:` addresses, `SO_REUSEADDR`, `TCP_NODELAY`, the accept retry set, SIGPIPE.
 //! Added for workerd, with no KJ counterpart: `loopback:` addresses (loopback.rs), which
 //! `workerd test` uses to exercise the network stack end to end inside one process.

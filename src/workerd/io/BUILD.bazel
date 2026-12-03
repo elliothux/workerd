@@ -33,6 +33,7 @@ wd_cc_library(
     # IoContext -> Worker -> ServiceWorkerGlobalScope -> (various api targets) dependency chain.
     # TODO(cleanup): Fix this.
     srcs = [
+        "dynamic-worker-limiter.c++",
         "features.c++",
         "hibernation-manager.c++",
         "io-channels.c++",
@@ -49,6 +50,7 @@ wd_cc_library(
     ] + ["//src/workerd/api:srcs"],
     hdrs = [
         "access-info.h",
+        "dynamic-worker-limiter.h",
         "hibernation-manager.h",
         "io-channels.h",
         "io-context.h",
@@ -92,6 +94,7 @@ wd_cc_library(
         ":external-pusher",
         ":features",
         ":frankenvalue",
+        ":host-extension_capnp",
         ":io-gate",
         ":io-helpers",
         ":limit-enforcer",
@@ -434,6 +437,8 @@ wd_cc_embed(
 
 wd_capnp_library(src = "cdp.capnp")
 
+wd_capnp_library(src = "host-extension.capnp")
+
 wd_capnp_library(
     src = "worker-interface.capnp",
     deps = [
@@ -485,6 +490,11 @@ kj_test(
     deps = [
         ":worker-source",
     ],
+)
+
+kj_test(
+    src = "dynamic-worker-limiter-test.c++",
+    deps = [":io"],
 )
 
 kj_test(
