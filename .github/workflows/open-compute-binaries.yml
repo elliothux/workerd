@@ -140,6 +140,15 @@ jobs:
           echo "build:macos --config=macos_lld_icf" >> .bazelrc
       - name: Check Tokio I/O graph
         run: ./build/rust_io_graph_check.sh --config=${{ matrix.config }}
+      - name: Check native Tokio Rust style and lints
+        run: >-
+          bazel build //src/rust/cxx/kj-rs-tokio
+          --strip=always
+          --config=${{ runner.os == 'Linux' && 'release_linux-without-pgo' || matrix.config }}
+          --@rules_rust//:extra_exec_rustc_flags=-Cstrip=none
+          --config=clippy
+          --config=rustfmt
+          --@rules_rust//:extra_rustc_flag=-Dwarnings
       - name: Build
         run: >-
           bazel build //src/workerd/server:workerd
@@ -188,15 +197,6 @@ jobs:
           --config=${{ matrix.config }}
           --@rules_rust//:extra_exec_rustc_flags=-Cstrip=none
           --test_output=errors
-      - name: Check native Tokio Rust style and lints
-        run: >-
-          bazel build //src/rust/cxx/kj-rs-tokio
-          --strip=always
-          --config=${{ matrix.config }}
-          --@rules_rust//:extra_exec_rustc_flags=-Cstrip=none
-          --config=clippy
-          --config=rustfmt
-          --@rules_rust//:extra_rustc_flag=-Dwarnings
       - name: Qualify Tokio reactor fairness and native I/O
         run: >-
           bazel test
