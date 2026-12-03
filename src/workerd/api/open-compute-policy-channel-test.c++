@@ -316,7 +316,7 @@ void policyTunnelTest(PolicyTunnelEnd end) {
         return socket;
       }
     }))JS"_kj)
-            .tryCast<jsg::JsObject>());
+                                           .tryCast<jsg::JsObject>());
     channel = open_compute::newPolicySubrequestChannel(env.context, callbacks);
   });
   auto client = channel->startRequest({});
@@ -481,7 +481,7 @@ KJ_TEST("public policy TCP opening cancellation closes a late Socket without acc
         return socket;
       }
     }))JS"_kj)
-            .tryCast<jsg::JsObject>());
+                                           .tryCast<jsg::JsObject>());
     channel = open_compute::newPolicySubrequestChannel(env.context, callbacks);
   });
   auto client = channel->startRequest({});
@@ -769,8 +769,8 @@ void policyWebSocketLeaseTest(PolicyLeaseEnd end) {
     fixture.enterWorkerLock([&](Worker::Lock& lock) {
       JSG_WITHIN_CONTEXT_SCOPE(lock, lock.getContext(), [&](jsg::Lock& js) {
         KJ_EXPECT(jsg::NonModuleScript::compile(js, "leaseCanceled"_kj, "policy-channel-test.js"_kj)
-                .runAndReturn(js)
-                .isTrue());
+                      .runAndReturn(js)
+                      .isTrue());
         KJ_EXPECT(
             jsg::NonModuleScript::compile(js, "lateSocketClosed"_kj, "policy-channel-test.js"_kj)
                 .runAndReturn(js)

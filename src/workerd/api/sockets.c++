@@ -1406,7 +1406,7 @@ jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOp
                   tlsOptions = kj::mv(tlsOptions),
                   openedResolver = openedPrPair.resolver.addRef(js),
                   remoteAddress = remoteAddress.clone(), localAddress = localAddress.clone()),
-              (self, openedResolver), (jsg::Lock& js) mutable {
+              (self, openedResolver), (jsg::Lock & js) mutable {
                 auto& context = IoContext::current();
 
                 self->detachStreams(js);
@@ -1418,10 +1418,10 @@ jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOp
 
                 auto acceptedHostname = domain.asPtr();
                 KJ_IF_SOME(s, tlsOptions) {
-                  KJ_IF_SOME(expectedHost, s.expectedServerHostname) {
-                    acceptedHostname = expectedHost;
-                  } else {
-                  }  // Needed to avoid compiler error/warning
+                KJ_IF_SOME(expectedHost, s.expectedServerHostname) {
+                acceptedHostname = expectedHost;
+                } else {
+                }  // Needed to avoid compiler error/warning
                 } else {
                 }  // Needed to avoid compiler error/warning
 
@@ -1441,9 +1441,9 @@ jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOp
                 // this point, so surface it to the application instead of failing an internal
                 // assert.
                 if (!transport.hasTlsStarter()) {
-                  openedResolver.reject(
-                      js, js.error("startTls() is not supported on this connection."));
-                  JSG_FAIL_REQUIRE(Error, "startTls() is not supported on this connection.");
+                openedResolver.reject(
+                    js, js.error("startTls() is not supported on this connection."));
+                JSG_FAIL_REQUIRE(Error, "startTls() is not supported on this connection.");
                 }
 
                 // Fork the starter promise because we need to create two separate things waiting

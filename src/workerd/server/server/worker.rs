@@ -1276,11 +1276,19 @@ impl ChannelFactory {
     }
 
     pub(crate) fn get_loader_grant(&self, channel: u32) -> Result<Box<LoaderGrant>> {
-        Ok(Box::new(LoaderGrant::root(Rc::clone(self.loader_namespace(channel)?))))
+        Ok(Box::new(LoaderGrant::root(Rc::clone(
+            self.loader_namespace(channel)?,
+        ))))
     }
 
-    pub(crate) fn create_loader_namespace(&self, channel: u32, name: &str) -> Result<Box<LoaderGrant>> {
-        Ok(Box::new(self.loader_namespace(channel)?.create_namespace(name)?))
+    pub(crate) fn create_loader_namespace(
+        &self,
+        channel: u32,
+        name: &str,
+    ) -> Result<Box<LoaderGrant>> {
+        Ok(Box::new(
+            self.loader_namespace(channel)?.create_namespace(name)?,
+        ))
     }
 
     pub(crate) fn revoke_loader_namespace(&self, channel: u32, name: &str) -> Result<()> {

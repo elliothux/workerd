@@ -335,8 +335,7 @@ kj::Promise<void> DynamicWorkerSource::ensureAllResolved() {
     promises.add(promise.then([this](Frankenvalue resolved) { env = kj::mv(resolved); }));
   }
   KJ_IF_SOME(promise, privateEnv.resolveCaps(resolveCap)) {
-    promises.add(
-        promise.then([this](Frankenvalue resolved) { privateEnv = kj::mv(resolved); }));
+    promises.add(promise.then([this](Frankenvalue resolved) { privateEnv = kj::mv(resolved); }));
   }
 
   auto resolveChannelSlot = [&](auto& slot) {

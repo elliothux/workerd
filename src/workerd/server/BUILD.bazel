@@ -550,6 +550,7 @@ kj_test(
 wd_cc_library(
     name = "host-container",
     hdrs = ["host-container.h"],
+    visibility = ["//src/workerd/server/factory:__pkg__"],
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:container_capnp",
@@ -557,7 +558,6 @@ wd_cc_library(
         "@capnp-cpp//src/capnp/compat:json",
         "@capnp-cpp//src/kj:kj-async-core",
     ],
-    visibility = ["//src/workerd/server/factory:__pkg__"],
 )
 
 kj_test(

@@ -1192,7 +1192,7 @@ KJ_TEST("Container reverse callback streams exceed the idle pool and all revoke 
   for (uint i = 0; i < 32; ++i) {
     auto pipe = kj::newTwoWayPipe();
     serving.add(revocation.wrap(server.listenHttp(kj::mv(pipe.ends[0])))
-            .eagerlyEvaluate([](kj::Exception&&) {}));
+                    .eagerlyEvaluate([](kj::Exception&&) {}));
     clients.add(kj::mv(pipe.ends[1]));
     auto client = kj::newHttpClient(table, *clients.back());
     kj::HttpHeaders headers(table);

@@ -876,10 +876,10 @@ struct DynamicWorkerSource {
       .env = env.clone(),
       .privateEnv = privateEnv.clone(),
       .hostPolicy = hostPolicy,
-      .hostContainer = hostContainer.map(
-          [](kj::Own<IoChannelFactory::HostContainerChannel>& channel) {
-        return kj::addRef(*channel);
-      }),
+      .hostContainer =
+          hostContainer.map([](kj::Own<IoChannelFactory::HostContainerChannel>& channel) {
+      return kj::addRef(*channel);
+    }),
       .pythonSnapshot =
           pythonSnapshot.map([](auto& snapshot) { return kj::heapArray<const byte>(snapshot); }),
       .preparePython = preparePython,

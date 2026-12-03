@@ -451,8 +451,8 @@ jsg::Ref<WorkerStub> WorkerLoader::get(
     return ioctx.awaitJs(js, getCode(js),
         [compatDateValidation, allowOpenComputePrivateEnv](
             jsg::Lock& js, WorkerCode code) -> DynamicWorkerSource {
-      return toDynamicWorkerSource(js, IoContext::current(), compatDateValidation,
-          allowOpenComputePrivateEnv, kj::mv(code));
+      return toDynamicWorkerSource(
+          js, IoContext::current(), compatDateValidation, allowOpenComputePrivateEnv, kj::mv(code));
     });
   });
 
@@ -735,8 +735,8 @@ DynamicWorkerSource WorkerLoader::toDynamicWorkerSource(jsg::Lock& js,
   if (code.openComputePrivateEnv != kj::none) {
     JSG_REQUIRE(allowOpenComputePrivateEnv, TypeError,
         "Private WorkerCode bindings require a host-issued WorkerLoader grant.");
-    JSG_REQUIRE(hostPolicy, TypeError,
-        "Private WorkerCode bindings require the configured host policy.");
+    JSG_REQUIRE(
+        hostPolicy, TypeError, "Private WorkerCode bindings require the configured host policy.");
   }
 
   auto extractedSource = extractSource(js, code);
@@ -909,8 +909,8 @@ DynamicWorkerSource WorkerLoader::toDynamicWorkerSource(jsg::Lock& js,
 
   kj::Maybe<kj::Own<IoChannelFactory::HostContainerChannel>> hostContainer;
   KJ_IF_SOME(container, code.openComputeContainer) {
-    JSG_REQUIRE(allowOpenComputePrivateEnv && hostPolicy,
-        TypeError, "Container attachment requires the configured host policy.");
+    JSG_REQUIRE(allowOpenComputePrivateEnv && hostPolicy, TypeError,
+        "Container attachment requires the configured host policy.");
     hostContainer = container->getChannel();
   }
 

@@ -606,8 +606,8 @@ KJ_TEST("INTERNAL binding dispatch rejects control copies and public policy rece
           [&]() { module->validatePublicTransport(kj::mv(receiver)); }, [&](jsg::Value error) {
         rejected = true;
         KJ_EXPECT(env.js.exceptionToKj(kj::mv(error))
-                .getDescription()
-                .contains("SERVICE_BINDING_DENIED"));
+                      .getDescription()
+                      .contains("SERVICE_BINDING_DENIED"));
       });
       KJ_EXPECT(rejected);
     };

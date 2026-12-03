@@ -1176,7 +1176,7 @@ class DeferredExecOutputHandle final: public rpc::Container::ProcessHandle::Serv
         output(deliver(kj::mv(gate),
             factory.capnpToKjExplicitEnd(stdoutWriter),
             factory.capnpToKjExplicitEnd(stderrWriter))
-                .eagerlyEvaluate(nullptr)) {}
+                   .eagerlyEvaluate(nullptr)) {}
 
   ~DeferredExecOutputHandle() noexcept(false) {
     destroyed = true;
@@ -1258,8 +1258,9 @@ KJ_TEST("Container::exec output retains its process handle until delayed streams
             env.context.getByteStreamFactory(), kj::mv(gate.promise), waited, destroyed)),
         true);
     pending.emplace(container->exec(env.js, kj::arr(kj::str("/command")), kj::none)
-            .then(env.js,
-                [](jsg::Lock& js, jsg::Ref<ExecProcess> process) { return process->output(js); }));
+                        .then(env.js, [](jsg::Lock& js, jsg::Ref<ExecProcess> process) {
+      return process->output(js);
+    }));
   });
   fixture.pollEventLoop();
   KJ_REQUIRE(waited, "Exec wait was not reached before delayed output");

@@ -25,7 +25,7 @@ class PolicyChannelState final: public kj::Refcounted {
         live(context.getWeakRef()),
         loopback(JSG_REQUIRE_NONNULL(
             context.getActor(), Error, "Public binding interception requires a Durable Object.")
-                .getLoopback()),
+                     .getLoopback()),
         callback(context.addObjectReverse(kj::heap<PolicyCallback>(
             PolicyCallback{jsg::JsRef<jsg::JsObject>(context.getCurrentLock(), handlers)}))) {}
 
@@ -140,11 +140,11 @@ class PolicyFetchEvent final: public WorkerInterface::CustomEvent {
         auto flags = FeatureFlags::get(js);
         if (flags.getEnableRequestSignal()) {
           signal.emplace(abortController
-                  .emplace(js.alloc<AbortController>(js,
-                      flags.getRequestSignalPassthrough()
-                          ? AbortSignal::Flag::NONE
-                          : AbortSignal::Flag::IGNORE_FOR_SUBREQUESTS))
-                  ->getSignal());
+                             .emplace(js.alloc<AbortController>(js,
+                                 flags.getRequestSignalPassthrough()
+                                     ? AbortSignal::Flag::NONE
+                                     : AbortSignal::Flag::IGNORE_FOR_SUBREQUESTS))
+                             ->getSignal());
         }
         auto request = js.alloc<Request>(js, method, url, Request::Redirect::MANUAL,
             kj::mv(jsHeaders),

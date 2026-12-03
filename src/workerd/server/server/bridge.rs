@@ -1152,7 +1152,11 @@ pub mod ffi {
         /// the error is what ends the process.
         fn abort_isolate(self: &ChannelFactory, reason: &str) -> Result<()>;
         fn get_loader_grant(self: &ChannelFactory, channel: u32) -> Result<Box<LoaderGrant>>;
-        fn create_loader_namespace(self: &ChannelFactory, channel: u32, name: &str) -> Result<Box<LoaderGrant>>;
+        fn create_loader_namespace(
+            self: &ChannelFactory,
+            channel: u32,
+            name: &str,
+        ) -> Result<Box<LoaderGrant>>;
         fn revoke_loader_namespace(self: &ChannelFactory, channel: u32, name: &str) -> Result<()>;
         fn revoke_loader_prefix(self: &ChannelFactory, channel: u32, prefix: &str) -> Result<()>;
         fn require_loader_factory(self: &ChannelFactory, channel: u32) -> Result<()>;

@@ -1165,7 +1165,7 @@ ContainerClient::ContainerClient(capnp::ByteStreamFactory& byteStreamFactory,
       egressState(kj::refcounted<EgressState>()) {
   if (this->outbound == kj::none && !staleSnapshotVolumeCheckScheduled.exchange(true)) {
     waitUntilTasks.add(warnAboutStaleSnapshotVolumes(network, kj::str(this->dockerPath))
-            .catch_([](kj::Exception&& e) {
+                           .catch_([](kj::Exception&& e) {
       KJ_LOG(WARNING, "failed to inspect snapshot volumes for staleness", e);
     }));
   }
@@ -3168,7 +3168,8 @@ kj::Promise<void> ContainerClient::exec(ExecContext context) {
   kj::Maybe<PrivateExecResponse> privateStarted;
   bool unpublished = true;
   KJ_DEFER(if (unpublished && privateKey != kj::none) {
-    waitUntilTasks.add(timer
+    waitUntilTasks.add(
+        timer
             .timeoutAfter(10 * kj::SECONDS,
                 cleanupPrivateExec(kj::str(killToken), kj::str(KJ_ASSERT_NONNULL(privateKey))))
             .catch_([](kj::Exception&&) {

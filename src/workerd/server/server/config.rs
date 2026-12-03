@@ -1816,18 +1816,26 @@ impl Server {
         self: &Rc<Self>,
         designator: &WorkerLoaderDesignator,
     ) -> Result<Rc<WorkerLoaderNamespace>> {
-        let mode = if designator.factory { LoaderMode::Factory } else { LoaderMode::Ordinary };
-        let new_loader = || WorkerLoaderNamespace::new(
-            Rc::downgrade(self),
-            designator.name.clone(),
-            mode,
-            designator.inherit_tails,
-        );
+        let mode = if designator.factory {
+            LoaderMode::Factory
+        } else {
+            LoaderMode::Ordinary
+        };
+        let new_loader = || {
+            WorkerLoaderNamespace::new(
+                Rc::downgrade(self),
+                designator.name.clone(),
+                mode,
+                designator.inherit_tails,
+            )
+        };
         let mut loaders = self.worker_loaders.borrow_mut();
         if let Some(id) = &designator.id {
             let loader = loaders.by_id.entry(id.clone()).or_insert_with(new_loader);
             if !loader.matches(mode, designator.inherit_tails) {
-                return Err(kj::failed!("WorkerLoader id {id} has conflicting factory or tail settings"));
+                return Err(kj::failed!(
+                    "WorkerLoader id {id} has conflicting factory or tail settings"
+                ));
             }
             return Ok(Rc::clone(loader));
         }

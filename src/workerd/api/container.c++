@@ -831,7 +831,7 @@ jsg::Promise<jsg::Ref<ExecProcess>> Container::exec(
           [weakIoContext = ioContext.getWeakRef(), options = kj::mv(options), ptyEnabled,
               stdoutInput = kj::mv(stdoutInput), stderrInput = kj::mv(stderrInput)](
               jsg::Lock& js, capnp::Response<rpc::Container::ExecResults> results) mutable
-              -> jsg::Ref<ExecProcess> {
+          -> jsg::Ref<ExecProcess> {
     auto& ioContext =
         KJ_REQUIRE_NONNULL(weakIoContext->tryGet(), "IoContext destroyed before exec() resolved");
     // The factory belongs to the thread context, so re-taking it here yields the same object.

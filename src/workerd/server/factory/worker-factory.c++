@@ -602,15 +602,13 @@ class WorkerStubChannelHandle final: public WorkerStubChannel {
 
   kj::Rc<IoChannelFactory::SubrequestChannel> getEntrypointResolved(
       kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits) override {
-    return subrequest_channel_into_kj(
-        stub->entrypoint(
-            toRust(name), toOwn(kj::mv(props)), toInvocationLimits(limits), admission.addRef()));
+    return subrequest_channel_into_kj(stub->entrypoint(
+        toRust(name), toOwn(kj::mv(props)), toInvocationLimits(limits), admission.addRef()));
   }
   kj::Rc<IoChannelFactory::ActorClassChannel> getActorClassResolved(
       kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits) override {
-    return actor_class_channel_into_kj(
-        stub->actor_class(toRust(name), toOwn(kj::mv(props)), toInvocationLimits(limits),
-            IoContext::current().getDynamicWorkerLimiter()));
+    return actor_class_channel_into_kj(stub->actor_class(toRust(name), toOwn(kj::mv(props)),
+        toInvocationLimits(limits), IoContext::current().getDynamicWorkerLimiter()));
   }
 
  private:
@@ -664,9 +662,10 @@ class WorkerLoaderChannelHandle final: public IoChannelFactory::WorkerLoaderChan
 
 class ObservedLoaderEntrypoint final: public IoChannelFactory::SubrequestChannel {
  public:
-  ObservedLoaderEntrypoint(kj::Rc<SubrequestChannel> entrypoint,
-      kj::Array<kj::Rc<SubrequestChannel>> tails)
-      : entrypoint(kj::mv(entrypoint)), tails(kj::mv(tails)) {}
+  ObservedLoaderEntrypoint(
+      kj::Rc<SubrequestChannel> entrypoint, kj::Array<kj::Rc<SubrequestChannel>> tails)
+      : entrypoint(kj::mv(entrypoint)),
+        tails(kj::mv(tails)) {}
 
   kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata) override {
     metadata.dynamicWorkerTails = KJ_MAP(tail, tails) { return tail.addRef(); };
@@ -850,7 +849,8 @@ class RustIoChannelFactory final: public IoChannelFactory {
     auto header = worker->factory.getImpl().threadContext.getHeaderIds().cfCacheNamespace;
     if (worker->isDynamic) {
       auto& source = KJ_ASSERT_NONNULL(worker->dynamicSource);
-      auto& channel = JSG_REQUIRE_NONNULL(source.cacheApiOutbound, Error, "No Cache was configured");
+      auto& channel =
+          JSG_REQUIRE_NONNULL(source.cacheApiOutbound, Error, "No Cache was configured");
       return kj::heap<CacheClientImpl>(channel.addRef(), header);
     }
     return kj::heap<CacheClientImpl>(subrequest_channel_into_kj(channels->cache_channel()), header);
@@ -1879,9 +1879,8 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     featureFlags = compileFlags(options, conf, *impl->flagsArena, errorReporter);
     source = WorkerdApi::extractSource(impl->name, conf, featureFlags, errorReporter);
     if (conf.hasModuleFallback()) moduleFallback = conf.getModuleFallback();
-    compileBindings = [globals = kj::heapArray(kj::from<Rust>(spec.globals))](
-                          jsg::Lock& lock, const Worker::Api& api,
-                          v8::Local<v8::Object> target) -> ExportPolicy {
+    compileBindings = [globals = kj::heapArray(kj::from<Rust>(spec.globals))](jsg::Lock& lock,
+                          const Worker::Api& api, v8::Local<v8::Object> target) -> ExportPolicy {
       compileGlobals(lock, api, globals, target);
       return kj::none;
     };
@@ -1924,15 +1923,15 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
         } catch (const kj::Exception&) {
           JSG_FAIL_REQUIRE(TypeError, "Host policy module is missing from configuration.");
         }
-        auto module = JSG_REQUIRE_NONNULL(maybeModule, TypeError,
-            "Host policy module is missing from configuration.");
+        auto module = JSG_REQUIRE_NONNULL(
+            maybeModule, TypeError, "Host policy module is missing from configuration.");
         auto factory = js.v8Get(module, "default");
         JSG_REQUIRE(factory->IsFunction(), TypeError, "Host policy factory must be a function.");
         v8::Local<v8::Value> args[] = {target, privateBindings};
-        auto policy = jsg::check(factory.As<v8::Function>()->Call(
-            js.v8Isolate->GetCurrentContext(), module, 2, args));
-        JSG_REQUIRE(policy->IsFunction(), TypeError,
-            "Host policy factory must return an export policy.");
+        auto policy = jsg::check(
+            factory.As<v8::Function>()->Call(js.v8Isolate->GetCurrentContext(), module, 2, args));
+        JSG_REQUIRE(
+            policy->IsFunction(), TypeError, "Host policy factory must return an export policy.");
         return js.v8Ref(policy.As<v8::Function>());
       }
       JSG_REQUIRE(dynamic.privateEnv.empty(), TypeError,

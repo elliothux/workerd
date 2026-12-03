@@ -69,7 +69,14 @@ export class Host extends DurableObject {
       TypeError
     );
     const calls = [];
-    const resolve = async (start, stop, completed, startup, expectedLeaseKey, monitor) => {
+    const resolve = async (
+      start,
+      stop,
+      completed,
+      startup,
+      expectedLeaseKey,
+      monitor
+    ) => {
       assert.equal(typeof expectedLeaseKey, 'string');
       assert.equal(typeof monitor, 'boolean');
       calls.push({ start, stop, completed, startup, monitor });
@@ -128,12 +135,17 @@ export class Host extends DurableObject {
     assert.equal(await plain.state(), true);
     grant.revoke();
     await assert.rejects(grant.start(), /Container operation failed/);
-    this.ctx.facets.abort('tenant', new Error('Stable attachment case completed'));
+    this.ctx.facets.abort(
+      'tenant',
+      new Error('Stable attachment case completed')
+    );
     const tcpGrant = this.env.factory.getContainer(
       this.ctx.facets,
       'TcpOnly',
       resolve,
-      async () => { throw new Error('Unexpected capture'); },
+      async () => {
+        throw new Error('Unexpected capture');
+      },
       {}
     );
     try {
@@ -155,7 +167,9 @@ export class Host extends DurableObject {
       }));
       const beforeTcp = calls.length;
       await tcpChild.registerTcpChannels();
-      assert.ok(calls.slice(beforeTcp).every((call) => !call.start && !call.stop));
+      assert.ok(
+        calls.slice(beforeTcp).every((call) => !call.start && !call.stop)
+      );
     } finally {
       tcpGrant.revoke();
       this.ctx.facets.abort('tenant', new Error('TCP owning case completed'));
