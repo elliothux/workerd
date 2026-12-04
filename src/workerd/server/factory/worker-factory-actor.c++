@@ -948,6 +948,7 @@ class HostContainerStateImpl final: public HostContainerState {
   }
 
   void clearLease() {
+    completedStopKey = kj::none;
     KJ_IF_SOME(previous, client) {
       previous->shutdown();
     }
@@ -959,27 +960,42 @@ class HostContainerStateImpl final: public HostContainerState {
     return kj::refcounted<HostContainerActivity>(*tracker, factory.timer);
   }
 
+  bool isCompletedStop(kj::StringPtr key) const {
+    KJ_IF_SOME(stopped, completedStopKey) {
+      if (stopped == key) {
+        requireCurrent();
+        return true;
+      }
+    }
+    return false;
+  }
+
   kj::Promise<kj::Maybe<HostContainerRpc::Resolved>> admit(
       bool start, bool stop, bool completed, kj::String startup, kj::String key, bool monitor) {
+    if (stop && isCompletedStop(key)) co_return kj::none;
     if (key.size() > 0) requireLease(key);
     auto hold = activity();
     kj::Maybe<HostContainerLease> result;
     co_await control([&]() -> kj::Promise<void> {
       requireCurrent();
+      if (stop && isCompletedStop(key)) co_return;
+      if (stop && key.size() > 0) requireLease(key);
       result = co_await resolve(start, stop, completed, kj::mv(startup), kj::str(key), monitor);
     });
     requireCurrent();
     if (key.size() > 0) {
-      requireLease(key);
       KJ_IF_SOME(resolved, result) {
         JSG_REQUIRE(resolved.leaseKey == key, Error, "Container execution authority changed.");
       }
+      if (stop && isCompletedStop(key)) co_return kj::none;
+      requireLease(key);
     }
     if (monitor) hold = {};
     if (stop && completed) {
       requireLease(key);
       inactivity.reset();
       clearLease();
+      completedStopKey = kj::str(key);
     }
     if (result == kj::none) co_return kj::none;
     auto& identity = KJ_ASSERT_NONNULL(result);
@@ -1038,14 +1054,17 @@ class HostContainerStateImpl final: public HostContainerState {
     auto key = kj::str(KJ_ASSERT_NONNULL(lease).leaseKey);
     auto hold = activity();
     co_await control([&]() -> kj::Promise<void> {
+      if (isCompletedStop(key)) co_return;
       requireLease(key);
       co_await resolve(false, true, false, kj::str(""), kj::str(key), false);
+      if (isCompletedStop(key)) co_return;
       requireLease(key);
       co_await resolve(false, true, true, kj::str(""), kj::str(key), false);
-      requireLease(key);
     });
+    if (isCompletedStop(key)) co_return;
     requireLease(key);
     clearLease();
+    completedStopKey = kj::mv(key);
   }
 
   WorkerFactory::Impl& factory;
@@ -1064,6 +1083,8 @@ class HostContainerStateImpl final: public HostContainerState {
       kj::refcounted<HostContainerRpc::MutationQueue>();
   kj::Maybe<kj::Own<HostContainerRpc>> rpcServer;
   kj::Maybe<HostContainerLease> lease;
+  // The monitor and destroy RPCs can both finish the same lease.
+  kj::Maybe<kj::String> completedStopKey;
   kj::Maybe<kj::Own<ContainerClient>> client;
   bool revoked = false;
   kj::Canceler pendingControl;
