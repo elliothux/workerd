@@ -218,8 +218,20 @@ pub struct ServeArgs {
     #[arg(long, value_name = "fd", value_parser = parse_control_fd)]
     pub control_fd: Option<u32>,
 
+    #[cfg(windows)]
+    #[arg(long, value_name = "handle", value_parser = parse_handle)]
+    pub control_handle: Option<u64>,
+
+    #[cfg(windows)]
+    #[arg(long, value_name = "handle", value_parser = parse_handle)]
+    pub drain_handle: Option<u64>,
+
     #[arg(long, value_name = "fd")]
     pub host_extension_fd: Option<u32>,
+
+    #[cfg(windows)]
+    #[arg(long, value_name = "handle", value_parser = parse_handle)]
+    pub host_extension_handle: Option<u64>,
 
     #[arg(long = "cluster-addr", value_name = "addr")]
     pub cluster_address: Option<String>,
@@ -504,6 +516,17 @@ fn parse_control_fd(param: &str) -> Result<u32, &'static str> {
     param
         .parse()
         .map_err(|_| "Output value must be a file descriptor (non-negative integer).")
+}
+
+#[cfg(windows)]
+fn parse_handle(param: &str) -> Result<u64, &'static str> {
+    let handle: u64 = param
+        .parse()
+        .map_err(|_| "Handle value must be a non-zero Win32 handle integer.")?;
+    if handle == 0 || handle == u64::MAX {
+        return Err("Handle value must not be 0 or INVALID_HANDLE_VALUE.");
+    }
+    Ok(handle)
 }
 
 /// `<name>=<value>` options as a map, last value per name winning.

@@ -253,7 +253,8 @@ class RequestLimitEnforcer final: public LimitEnforcer {
       // (possible only with deterministic test clocks or a boundary-exact overrun), condemn
       // now. The exception is stashed in the state; the next limits check throws it.
       KJ_IF_SOME(budget, enforcer.limits.cpu) {
-        if (enforcer.cpuUsed > budget) {
+        if (enforcer.cpuUsed >= budget ||
+            enforcer.isolateState->violation() == StandaloneLimitViolation::CPU) {
           enforcer.isolateState->takeCondemnedException(StandaloneLimitViolation::CPU);
         }
       }
@@ -665,29 +666,31 @@ StandaloneLimitWatchdog::TurnToken StandaloneLimitWatchdog::registerTurn(
 }
 
 void StandaloneLimitWatchdog::finishTurn(const TurnToken& token, kj::Duration turnDelta) {
+  {
+    auto entries = registry.lockExclusive();
+    for (uint i = 0; i < entries->size(); ++i) {
+      if ((*entries)[i].epoch == token.epoch) {
+        removeIndex(*entries, i);
+        break;
+      }
+    }
+    // The turn that now becomes innermost on this thread is an enclosing turn; it must not be
+    // billed for the CPU the finished (nested) turn consumed, so shift its deadline forward.
+    uint64_t latestEpoch = 0;
+    ActiveTurn* enclosing = nullptr;
+    for (auto& entry: *entries) {
+      if (entry.threadHandle == token.threadHandle && entry.epoch > latestEpoch) {
+        latestEpoch = entry.epoch;
+        enclosing = &entry;
+      }
+    }
+    if (enclosing != nullptr) {
+      KJ_IF_SOME(deadline, enclosing->deadline) {
+        enclosing->deadline = deadline + turnDelta;
+      }
+    }
+  }
   clock_->releaseCapture(token.threadHandle);
-  auto entries = registry.lockExclusive();
-  for (uint i = 0; i < entries->size(); ++i) {
-    if ((*entries)[i].epoch == token.epoch) {
-      removeIndex(*entries, i);
-      break;
-    }
-  }
-  // The turn that now becomes innermost on this thread is an enclosing turn; it must not be
-  // billed for the CPU the finished (nested) turn consumed, so shift its deadline forward.
-  uint64_t latestEpoch = 0;
-  ActiveTurn* enclosing = nullptr;
-  for (auto& entry: *entries) {
-    if (entry.threadHandle == token.threadHandle && entry.epoch > latestEpoch) {
-      latestEpoch = entry.epoch;
-      enclosing = &entry;
-    }
-  }
-  if (enclosing != nullptr) {
-    KJ_IF_SOME(deadline, enclosing->deadline) {
-      enclosing->deadline = deadline + turnDelta;
-    }
-  }
 }
 
 void StandaloneLimitWatchdog::pollOnce() {

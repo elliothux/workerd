@@ -348,6 +348,10 @@ async fn transport(
         Accepted::Socket(Socket::Tcp(stream), _) => Box::pin(stream),
         #[cfg(unix)]
         Accepted::Socket(Socket::Unix(stream), _) => Box::pin(stream),
+        #[cfg(windows)]
+        Accepted::Socket(Socket::NamedPipe(_), _) => {
+            return Err(kj::failed!("named pipes are not supported by listeners"));
+        }
         Accepted::Loopback(stream) => Box::pin(stream),
     };
     let Some(config) = tls else {
@@ -373,6 +377,8 @@ fn hangup(accepted: &Accepted) -> Hangup {
         Accepted::Socket(Socket::Unix(stream), _) => {
             kj_rs_io::when_write_disconnected(stream).err_into().boxed()
         }
+        #[cfg(windows)]
+        Accepted::Socket(Socket::NamedPipe(_), _) => futures::future::pending().boxed(),
         Accepted::Loopback(stream) => stream.hangup(),
     }
 }

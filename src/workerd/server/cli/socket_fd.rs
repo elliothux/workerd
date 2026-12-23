@@ -43,5 +43,11 @@ mod imp;
 
 pub use imp::InheritedSocket;
 pub use imp::control_file;
+#[cfg(windows)]
+pub use imp::control_handle;
+#[cfg(windows)]
+pub use imp::drain_handle;
+#[cfg(windows)]
+pub use imp::host_extension_handle;
 #[cfg(unix)]
 pub use imp::host_extension_socket;

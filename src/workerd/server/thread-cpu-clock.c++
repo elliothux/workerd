@@ -4,10 +4,20 @@
 
 #include "thread-cpu-clock.h"
 
+#include <kj/debug.h>
+
+#if _WIN32
+#include <windows.h>
+
+#include <kj/win32-api-version.h>
+#include <kj/windows-sanity.h>
+
+#include <cstdint>
+#include <limits>
+#else
 #include <pthread.h>
 #include <time.h>
-
-#include <kj/debug.h>
+#endif
 
 #if __APPLE__
 #include <mach/mach.h>
@@ -60,6 +70,84 @@ class MachCpuClock final {
     return kj::Duration(info.user_time.seconds * kj::SECONDS +
         info.user_time.microseconds * kj::MICROSECONDS + info.system_time.seconds * kj::SECONDS +
         info.system_time.microseconds * kj::MICROSECONDS);
+  }
+};
+#elif _WIN32
+// Per-thread CPU time via Win32 GetThreadTimes(). GetCurrentThread() returns a pseudo-handle
+// that always resolves to the caller, so cross-thread watchdog sampling duplicates a real handle
+// with THREAD_QUERY_LIMITED_INFORMATION and closes it once in releaseCapture().
+class Win32CpuClock final {
+ public:
+  kj::Duration currentThreadCpu() const {
+    FILETIME creationTime{};
+    FILETIME exitTime{};
+    FILETIME kernelTime{};
+    FILETIME userTime{};
+    KJ_ASSERT(
+        GetThreadTimes(GetCurrentThread(), &creationTime, &exitTime, &kernelTime, &userTime) != 0,
+        "GetThreadTimes(GetCurrentThread()) failed", GetLastError());
+    auto reading = durationFromFileTimes(kernelTime, userTime);
+    return KJ_ASSERT_NONNULL(reading, "GetThreadTimes(GetCurrentThread()) overflowed kj::Duration");
+  }
+
+  kj::Maybe<kj::Duration> readCapturedThread(uint64_t handle) const {
+    if (handle == 0) return kj::none;
+    return read(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)));
+  }
+
+  uint64_t captureCurrentThread() const {
+    static_assert(sizeof(HANDLE) <= sizeof(uint64_t), "HANDLE larger than handle");
+    HANDLE realHandle = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &realHandle,
+            THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0) == 0) {
+      return 0;
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(realHandle));
+  }
+
+  void releaseCapture(uint64_t handle) const {
+    if (handle != 0) {
+      CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)));
+    }
+  }
+
+ private:
+  static kj::Maybe<kj::Duration> read(HANDLE thread) {
+    if (thread == nullptr) return kj::none;
+    FILETIME creationTime{};
+    FILETIME exitTime{};
+    FILETIME kernelTime{};
+    FILETIME userTime{};
+    if (GetThreadTimes(thread, &creationTime, &exitTime, &kernelTime, &userTime) == 0) {
+      return kj::none;
+    }
+    return durationFromFileTimes(kernelTime, userTime);
+  }
+
+  static kj::Maybe<kj::Duration> durationFromFileTimes(
+      const FILETIME& kernelTime, const FILETIME& userTime) {
+    ULARGE_INTEGER kernelTicks{};
+    kernelTicks.LowPart = kernelTime.dwLowDateTime;
+    kernelTicks.HighPart = kernelTime.dwHighDateTime;
+    ULARGE_INTEGER userTicks{};
+    userTicks.LowPart = userTime.dwLowDateTime;
+    userTicks.HighPart = userTime.dwHighDateTime;
+
+    constexpr uint64_t MAX_UINT64 = std::numeric_limits<uint64_t>::max();
+    if (kernelTicks.QuadPart > MAX_UINT64 - userTicks.QuadPart) {
+      return kj::none;
+    }
+    uint64_t totalTicks = kernelTicks.QuadPart + userTicks.QuadPart;
+
+    constexpr uint64_t MAX_DURATION_NS = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    constexpr uint64_t MAX_TICKS = MAX_DURATION_NS / 100;
+    if (totalTicks > MAX_TICKS) {
+      return kj::none;
+    }
+
+    int64_t micros = static_cast<int64_t>(totalTicks / 10);
+    int64_t remNanos = static_cast<int64_t>((totalTicks % 10) * 100);
+    return kj::Duration(micros * kj::MICROSECONDS + remNanos * kj::NANOSECONDS);
   }
 };
 #else
@@ -127,6 +215,8 @@ class RealThreadCpuClock final: public ThreadCpuClock {
  private:
 #if __APPLE__
   MachCpuClock impl;
+#elif _WIN32
+  Win32CpuClock impl;
 #else
   PthreadCpuClock impl;
 #endif

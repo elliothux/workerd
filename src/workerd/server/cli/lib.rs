@@ -723,6 +723,23 @@ fn serve_options<T: CommandFactory>(
     if serve.host_extension_fd.is_some() {
         usage_error::<T>("--host-extension-fd is not supported on Windows".to_owned());
     }
+    #[cfg(windows)]
+    if serve.control_fd.is_some() && serve.control_handle.is_some() {
+        usage_error::<T>("--control-fd and --control-handle are mutually exclusive".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(h) = serve.control_handle
+            && (serve.drain_handle == Some(h) || serve.host_extension_handle == Some(h))
+        {
+            usage_error::<T>(format!("--control-handle={h}: handle is already in use"));
+        }
+        if let Some(h) = serve.drain_handle
+            && serve.host_extension_handle == Some(h)
+        {
+            usage_error::<T>(format!("--drain-handle={h}: handle is already in use"));
+        }
+    }
     #[cfg(unix)]
     let host_extension = serve.host_extension_fd.map(|fd| {
         if serve.control_fd == Some(fd) || serve.socket_fd_overrides.iter().any(|s| s.fd == fd) {
@@ -732,6 +749,12 @@ fn serve_options<T: CommandFactory>(
         }
         socket_fd::host_extension_socket(fd)
             .unwrap_or_else(|error| usage_error::<T>(format!("--host-extension-fd={fd}: {error}")))
+    });
+    #[cfg(windows)]
+    let host_extension = serve.host_extension_handle.map(|handle| {
+        socket_fd::host_extension_handle(handle).unwrap_or_else(|error| {
+            usage_error::<T>(format!("--host-extension-handle={handle}: {error}"))
+        })
     });
     let mut inherited = Vec::with_capacity(serve.socket_fd_overrides.len());
     let mut socket_fds = std::collections::HashMap::new();
@@ -755,11 +778,25 @@ fn serve_options<T: CommandFactory>(
         socket_fd::control_file(fd)
             .unwrap_or_else(|error| usage_error::<T>(format!("--control-fd={fd}: {error}")))
     });
+    #[cfg(windows)]
+    let control = control.or_else(|| {
+        serve.control_handle.map(|handle| {
+            socket_fd::control_handle(handle).unwrap_or_else(|error| {
+                usage_error::<T>(format!("--control-handle={handle}: {error}"))
+            })
+        })
+    });
+    #[cfg(windows)]
+    let drain_handle = serve.drain_handle.map(|handle| {
+        socket_fd::drain_handle(handle)
+            .unwrap_or_else(|error| usage_error::<T>(format!("--drain-handle={handle}: {error}")))
+    });
     let options = RunOptions {
         socket_addresses: args::override_map(serve.socket_addr_overrides),
         socket_fds,
         control,
-        #[cfg(unix)]
+        #[cfg(windows)]
+        drain_handle,
         host_extension,
         debug_port: serve.debug_port,
         cluster_address: serve.cluster_address,

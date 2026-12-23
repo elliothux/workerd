@@ -113,6 +113,27 @@ KJ_TEST("startup overrun condemns the isolate and reports the stable CPU excepti
   KJ_EXPECT_THROW_RECOVERABLE(OVERLOADED, inFlight.wait(waitScope));
 }
 
+KJ_TEST("startup at the exact CPU budget condemns the isolate and reports the CPU exception") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  Fixture fix;
+  auto enforcer = fix.makeEnforcer();
+
+  kj::Promise<void> inFlight = fix.state->onLimitsExceeded();
+
+  kj::OneOf<kj::Exception, kj::Duration> limitErrorOrTime;
+  {
+    auto scope = enforcer->enterBoundedStartup(limitErrorOrTime);
+    fix.fake.now = 1000 * kj::MILLISECONDS;  // exact 1 s boundary
+  }
+  KJ_EXPECT(limitErrorOrTime.tryGet<kj::Exception>() != kj::none);
+  auto& exception = KJ_ASSERT_NONNULL(limitErrorOrTime.tryGet<kj::Exception>());
+  KJ_EXPECT(exception.getDescription().contains("CPU time limit"));
+  KJ_EXPECT(exception.getDetail(CPU_LIMIT_DETAIL_ID) != kj::none);
+  KJ_EXPECT(fix.evictions == 1);
+  KJ_EXPECT_THROW_RECOVERABLE(OVERLOADED, inFlight.wait(waitScope));
+}
+
 KJ_TEST("host preparation budget is bounded independently of Standard startup") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);

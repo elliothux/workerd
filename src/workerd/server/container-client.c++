@@ -35,6 +35,10 @@
 #include <cmath>
 #include <limits>
 
+#if _WIN32
+#include <kj-rs-io/async-io.h>
+#endif
+
 namespace workerd::server {
 
 // Whether an exec's stderr is merged into its stdout stream.
@@ -599,6 +603,41 @@ kj::Array<kj::byte> createTarWithFile(
   return tar;
 }
 
+#if _WIN32
+constexpr kj::StringPtr WINDOWS_BROKER_PIPE_PREFIX = "npipe:open-compute-broker-"_kj;
+
+bool isAsciiAlnum(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+kj::StringPtr parseWindowsBrokerPipeSlug(kj::StringPtr dockerPath) {
+  KJ_REQUIRE(dockerPath.startsWith(WINDOWS_BROKER_PIPE_PREFIX),
+      "Invalid Windows container broker pipe address.");
+  auto slug = dockerPath.slice(WINDOWS_BROKER_PIPE_PREFIX.size());
+  KJ_REQUIRE(slug.size() > 0 && slug.size() <= 128 && isAsciiAlnum(slug[0]),
+      "Invalid Windows container broker pipe slug.");
+  for (char c: slug) {
+    KJ_REQUIRE(isAsciiAlnum(c) || c == '_' || c == '-',
+        "Invalid Windows container broker pipe slug.");
+  }
+  return slug;
+}
+#endif
+
+// Connects to the configured Docker/broker endpoint. On Windows, strictly scoped
+// `npipe:open-compute-broker-<slug>` addresses open the broker named pipe directly without
+// exposing named pipes to general kj::Network address resolvers.
+kj::Promise<kj::Own<kj::AsyncIoStream>> connectDockerEndpoint(
+    kj::Network& network, kj::StringPtr dockerPath) {
+#if _WIN32
+  if (dockerPath.startsWith("npipe:")) {
+    co_return co_await kj_rs_io::connectBrokerPipe(parseWindowsBrokerPipeSlug(dockerPath));
+  }
+#endif
+  auto address = co_await network.parseAddress(dockerPath);
+  co_return co_await address->connect();
+}
+
 // Shared Docker API HTTP helper. Connects to the Docker socket, sends a request with an
 // optional body, and reads the response as raw bytes.
 kj::Promise<DockerBinaryResponse> dockerApiRequestRaw(kj::Network& network,
@@ -610,8 +649,7 @@ kj::Promise<DockerBinaryResponse> dockerApiRequestRaw(kj::Network& network,
     uint64_t maxResponseSize,
     kj::Maybe<kj::String> controlToken = kj::none) {
   kj::HttpHeaderTable headerTable;
-  auto address = co_await network.parseAddress(dockerPath);
-  auto connection = co_await address->connect();
+  auto connection = co_await connectDockerEndpoint(network, dockerPath);
   auto httpClient = kj::newHttpClient(headerTable, *connection).attach(kj::mv(connection));
   kj::HttpHeaders headers(headerTable);
   KJ_IF_SOME(token, controlToken) {
@@ -787,8 +825,7 @@ kj::Promise<DockerStreamedResponse> dockerApiStreamedRequest(kj::Network& networ
     kj::String endpoint,
     const kj::HttpHeaders& headers,
     kj::Maybe<kj::ArrayPtr<const kj::byte>> body = kj::none) {
-  auto address = co_await network.parseAddress(dockerPath);
-  auto connection = co_await address->connect();
+  auto connection = co_await connectDockerEndpoint(network, dockerPath);
 
   auto requestHeaders = headers.serializeRequest(method, endpoint);
   KJ_IF_SOME(requestBody, body) {
@@ -1891,8 +1928,7 @@ kj::Promise<void> ContainerClient::writeFileToContainer(kj::StringPtr container,
     kj::StringPtr filename,
     kj::ArrayPtr<const kj::byte> content) {
   kj::HttpHeaderTable table;
-  auto address = co_await network.parseAddress(kj::str(dockerPath));
-  auto connection = co_await address->connect();
+  auto connection = co_await connectDockerEndpoint(network, dockerPath);
   auto httpClient = kj::newHttpClient(table, *connection).attach(kj::mv(connection));
 
   auto tar = createTarWithFile(filename, content);

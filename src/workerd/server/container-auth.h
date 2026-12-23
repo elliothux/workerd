@@ -18,7 +18,7 @@ inline bool containerTokenMatches(kj::StringPtr expected, kj::StringPtr presente
 
 inline bool containerCallbackAuthorized(
     const kj::Maybe<kj::String>& expected, const kj::HttpHeaders& headers) {
-  uint count = 0;
+  kj::uint count = 0;
   kj::Maybe<kj::StringPtr> presented;
   headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
     if (workerd::strcaseeq(name, CONTAINER_CALLBACK_HEADER)) {

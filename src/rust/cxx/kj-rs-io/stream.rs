@@ -64,6 +64,10 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::PipeMode;
 
 use crate::error::KjIoError;
 use crate::error::Result;
@@ -75,6 +79,11 @@ use crate::ffi::SocketAddress;
 pub struct TokioStream {
     inner: Arc<Inner>,
 }
+
+#[cfg(windows)]
+/// Cap per-write size on message-mode Windows named pipes to avoid upstream `mio-1.2.2`'s
+/// hardcoded 4 KiB read-buffer `ERROR_MORE_DATA` truncation on server-side Tokio named pipes.
+const MESSAGE_PIPE_MAX_WRITE: usize = 4096;
 
 /// The shared state behind a [`TokioStream`] and every operation in flight on it.
 struct Inner {
@@ -88,6 +97,10 @@ struct Inner {
     /// all.
     #[cfg(unix)]
     hangup_watch: std::sync::OnceLock<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+    /// Cached `GetNamedPipeInfo()` mode for Windows named pipes so writes and `shutdown_write()`
+    /// do not re-query the kernel.
+    #[cfg(windows)]
+    named_pipe_mode: Option<PipeMode>,
     /// Set by `abortRead()`. A read parked on readiness is woken through `read_abort` and returns
     /// EOF; later reads return EOF without touching the socket. tokio issues `recv` only once the
     /// poller reports readability, and not every poller reports a *local* receive shutdown (AFD
@@ -95,6 +108,9 @@ struct Inner {
     /// than relying on `shutdown(2)` to surface as an event.
     read_aborted: std::sync::atomic::AtomicBool,
     read_abort: tokio::sync::Notify,
+    /// Set by `shutdown_write()` on Windows message-mode named pipes so later writes fail with
+    /// `BrokenPipe` and repeated `shutdown_write()` calls are idempotent.
+    write_shutdown: std::sync::atomic::AtomicBool,
 }
 
 /// A registered tokio socket of either family.
@@ -106,6 +122,8 @@ pub enum Socket {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(UnixStream),
+    #[cfg(windows)]
+    NamedPipe(NamedPipeClient),
 }
 
 impl Socket {
@@ -121,24 +139,32 @@ impl Socket {
     }
 
     /// Borrows the live tokio socket's `SOCKET` (tokio's `TcpStream` implements `AsSocket`):
-    /// the Windows counterpart of [`Socket::as_borrowed_fd`]. Only the Tcp variant exists on
-    /// Windows.
+    /// the Windows counterpart of [`Socket::as_borrowed_fd`]. Returns `None` for non-socket
+    /// streams such as named pipes.
     #[cfg(windows)]
-    fn as_borrowed_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+    fn as_borrowed_socket(&self) -> Option<std::os::windows::io::BorrowedSocket<'_>> {
         use std::os::windows::io::AsSocket;
         match self {
-            Self::Tcp(s) => s.as_socket(),
+            Self::Tcp(s) => Some(s.as_socket()),
+            Self::NamedPipe(_) => None,
         }
     }
 
     /// Runs `f` on a `socket2::SockRef` borrowing the live socket: the socket-option surface
     /// (`shutdown` / `getsockname` / `getpeername`) on either platform.
-    fn with_sock_ref<T>(&self, f: impl FnOnce(&socket2::SockRef<'_>) -> T) -> T {
+    fn with_sock_ref<T>(&self, f: impl FnOnce(&socket2::SockRef<'_>) -> T) -> Result<T> {
         #[cfg(unix)]
-        let sock = self.as_borrowed_fd();
+        {
+            let sock = self.as_borrowed_fd();
+            Ok(f(&socket2::SockRef::from(&sock)))
+        }
         #[cfg(windows)]
-        let sock = self.as_borrowed_socket();
-        f(&socket2::SockRef::from(&sock))
+        {
+            let sock = self
+                .as_borrowed_socket()
+                .ok_or_else(|| KjIoError::other("socket", "not a socket"))?;
+            Ok(f(&socket2::SockRef::from(&sock)))
+        }
     }
 
     async fn ready(&self, interest: Interest) -> std::io::Result<()> {
@@ -146,6 +172,8 @@ impl Socket {
             Self::Tcp(s) => s.ready(interest).await.map(|_| ()),
             #[cfg(unix)]
             Self::Unix(s) => s.ready(interest).await.map(|_| ()),
+            #[cfg(windows)]
+            Self::NamedPipe(p) => p.ready(interest).await.map(|_| ()),
         }
     }
 
@@ -157,6 +185,8 @@ impl Socket {
             Self::Tcp(s) => s.try_read_buf(&mut buf),
             #[cfg(unix)]
             Self::Unix(s) => s.try_read_buf(&mut buf),
+            #[cfg(windows)]
+            Self::NamedPipe(p) => p.try_read_buf(&mut buf),
         }
     }
 
@@ -164,19 +194,47 @@ impl Socket {
         self.ready(Interest::READABLE).await
     }
 
-    fn try_write(&self, buf: &[u8]) -> std::io::Result<usize> {
+    fn try_write(&self, buf: &[u8], cap_message_pipe: bool) -> std::io::Result<usize> {
+        #[cfg(not(windows))]
+        let _ = cap_message_pipe;
         match self {
             Self::Tcp(s) => s.try_write(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.try_write(buf),
+            #[cfg(windows)]
+            Self::NamedPipe(p) => {
+                let buf = if cap_message_pipe && buf.len() > MESSAGE_PIPE_MAX_WRITE {
+                    &buf[..MESSAGE_PIPE_MAX_WRITE]
+                } else {
+                    buf
+                };
+                p.try_write(buf)
+            }
         }
     }
 
-    fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+    fn try_write_vectored(
+        &self,
+        bufs: &[IoSlice<'_>],
+        cap_message_pipe: bool,
+    ) -> std::io::Result<usize> {
+        #[cfg(not(windows))]
+        let _ = cap_message_pipe;
         match self {
             Self::Tcp(s) => s.try_write_vectored(bufs),
             #[cfg(unix)]
             Self::Unix(s) => s.try_write_vectored(bufs),
+            #[cfg(windows)]
+            Self::NamedPipe(p) => {
+                if cap_message_pipe {
+                    let Some(first) = bufs.iter().find(|s| !s.is_empty()) else {
+                        return Ok(0);
+                    };
+                    let bytes: &[u8] = first;
+                    return p.try_write(&bytes[..bytes.len().min(MESSAGE_PIPE_MAX_WRITE)]);
+                }
+                p.try_write_vectored(bufs)
+            }
         }
     }
 
@@ -192,6 +250,11 @@ impl Socket {
             Self::Unix(s) => s
                 .local_addr()
                 .map(|addr| SocketAddress::from(&std::os::unix::net::SocketAddr::from(addr))),
+            #[cfg(windows)]
+            Self::NamedPipe(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "not a socket",
+            )),
         }
     }
 
@@ -203,6 +266,11 @@ impl Socket {
             Self::Unix(s) => s
                 .peer_addr()
                 .map(|addr| SocketAddress::from(&std::os::unix::net::SocketAddr::from(addr))),
+            #[cfg(windows)]
+            Self::NamedPipe(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "not a socket",
+            )),
         }
     }
 }
@@ -213,6 +281,13 @@ fn wrote_zero_bytes() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
         "wrote zero bytes (connection closed)",
+    )
+}
+
+fn write_after_shutdown() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "write after shutdownWrite()",
     )
 }
 
@@ -257,9 +332,22 @@ async fn read_min(inner: &Inner, buf: &mut [MaybeUninit<u8>], min_bytes: usize) 
 
 /// Write-all semantics, same shape as [`read_min`].
 async fn write_all(inner: &Inner, buf: &[u8]) -> Result<()> {
+    if inner
+        .write_shutdown
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(op("write()")(write_after_shutdown()));
+    }
+    let cap_message_pipe = inner.is_message_pipe();
     let mut written = 0;
     while written < buf.len() {
-        match inner.socket.try_write(&buf[written..]) {
+        if inner
+            .write_shutdown
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(op("write()")(write_after_shutdown()));
+        }
+        match inner.socket.try_write(&buf[written..], cap_message_pipe) {
             Ok(0) => return Err(op("write()")(wrote_zero_bytes())),
             Ok(n) => written += n,
             Err(e) if would_block(&e) => inner.wait_writable().await?,
@@ -326,6 +414,13 @@ async fn read_with_fds(
 /// Empty pieces are dropped up front: a leading run of them would write zero bytes --
 /// indistinguishable from a closed connection -- while data still waits further down.
 async fn write_all_pieces(inner: &Inner, pieces: &crate::ffi::KjPieces) -> Result<()> {
+    if inner
+        .write_shutdown
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(op("writev()")(write_after_shutdown()));
+    }
+    let cap_message_pipe = inner.is_message_pipe();
     let count = crate::ffi::kj_pieces_count(pieces);
     let mut slices = Vec::with_capacity(count);
     for index in 0..count {
@@ -338,7 +433,13 @@ async fn write_all_pieces(inner: &Inner, pieces: &crate::ffi::KjPieces) -> Resul
     }
     let mut bufs: &mut [IoSlice<'_>] = &mut slices;
     while !bufs.is_empty() {
-        match inner.socket.try_write_vectored(bufs) {
+        if inner
+            .write_shutdown
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(op("writev()")(write_after_shutdown()));
+        }
+        match inner.socket.try_write_vectored(bufs, cap_message_pipe) {
             Ok(0) => return Err(op("writev()")(wrote_zero_bytes())),
             Ok(n) => IoSlice::advance_slices(&mut bufs, n),
             Err(e) if would_block(&e) => inner.wait_writable().await?,
@@ -350,6 +451,16 @@ async fn write_all_pieces(inner: &Inner, pieces: &crate::ffi::KjPieces) -> Resul
 }
 
 impl Inner {
+    fn is_message_pipe(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self.named_pipe_mode, Some(PipeMode::Message))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
     /// Waits for readability or for `abortRead()`, whichever comes first; the caller re-checks
     /// `read_aborted` before reading. `Notified::enable` registers the waiter *before* the flag
     /// is consulted, so an abort landing between the two is not lost (`notify_waiters` wakes
@@ -472,14 +583,22 @@ pub fn when_write_disconnected(_socket: &TcpStream) -> impl Future<Output = Resu
 impl TokioStream {
     /// Wraps a socket net.rs registered with the loop's runtime.
     pub(crate) fn new(socket: Socket) -> Result<Self> {
+        #[cfg(windows)]
+        let named_pipe_mode = match &socket {
+            Socket::NamedPipe(pipe) => Some(pipe.info().map_err(op("GetNamedPipeInfo()"))?.mode),
+            Socket::Tcp(_) => None,
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 socket,
                 owner: crate::current_loop_runtime_id()?,
                 #[cfg(unix)]
                 hangup_watch: std::sync::OnceLock::new(),
+                #[cfg(windows)]
+                named_pipe_mode,
                 read_aborted: std::sync::atomic::AtomicBool::new(false),
                 read_abort: tokio::sync::Notify::new(),
+                write_shutdown: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
@@ -538,27 +657,85 @@ impl TokioStream {
     /// `shutdown(SHUT_WR)`: cleanly shut down the write end, keeping the read end open.
     /// `shutdown(2)` acts on the socket, not on a descriptor, so a `SockRef` borrow of the live
     /// socket is all it needs, identical on unix and windows.
+    ///
+    /// On Windows named pipes, there is no OS half-close syscall: message-mode pipes emit a
+    /// zero-length message (matching go-winio's `CloseWrite`), while byte-mode pipes fail
+    /// explicitly because a zero-length `WriteFile` is a documented no-op.
     fn shutdown_write(&self) -> Result<()> {
-        self.shared()
+        let shared = self.shared();
+        #[cfg(windows)]
+        if let Socket::NamedPipe(pipe) = &shared.socket {
+            return match shared.named_pipe_mode {
+                Some(PipeMode::Message) => {
+                    if shared
+                        .write_shutdown
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        return Ok(());
+                    }
+                    match pipe.try_write(&[]) {
+                        Ok(_) => Ok(()),
+                        Err(e) if would_block(&e) => {
+                            crate::ensure_owner_loop(shared.owner)?;
+                            // Keep `shared` alive on the runtime until the pending overlapped
+                            // write completes and the zero-byte EOF message is sent; KJ's
+                            // `shutdownWrite()` itself is synchronous and returns immediately.
+                            let _ = tokio::spawn(async move {
+                                let Socket::NamedPipe(pipe) = &shared.socket else {
+                                    return;
+                                };
+                                loop {
+                                    match pipe.try_write(&[]) {
+                                        Ok(_) => return,
+                                        Err(e) if would_block(&e) => {
+                                            if shared.wait_writable().await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Err(e) if interrupted(&e) => {}
+                                        Err(_) => return,
+                                    }
+                                }
+                            });
+                            Ok(())
+                        }
+                        Err(e) => Err(op("WriteFile(0)")(e)),
+                    }
+                }
+                Some(PipeMode::Byte) => Err(KjIoError::other(
+                    "shutdownWrite()",
+                    "byte-mode Windows named pipes do not support half-close",
+                )),
+                _ => Err(KjIoError::other(
+                    "shutdownWrite()",
+                    "unsupported Windows named pipe mode",
+                )),
+            };
+        }
+        shared
             .socket
-            .with_sock_ref(|sock| sock.shutdown(std::net::Shutdown::Write))
+            .with_sock_ref(|sock| sock.shutdown(std::net::Shutdown::Write))?
             .map_err(op("shutdown(SHUT_WR)"))
     }
 
     /// `kj::AsyncIoStream::abortRead`: a pending read observes EOF and later reads return EOF
     /// (kj-http and the WebSocket abort path rely on this to terminate reads), on every platform
     /// -- the stream records the abort and wakes the parked read itself (see [`Inner`]) -- plus
-    /// `shutdown(SHUT_RD)` as KJ's `AsyncStreamFd::abortRead` does, so the peer-facing effect is
-    /// KJ's too. Errors surface as KJ's own `KJ_SYSCALL` would.
+    /// `shutdown(SHUT_RD)` on sockets as KJ's `AsyncStreamFd::abortRead` does, so the peer-facing
+    /// effect is KJ's too. Errors surface as KJ's own `KJ_SYSCALL` would.
     fn abort_read(&self) -> Result<()> {
         let inner = self.shared();
         inner
             .read_aborted
             .store(true, std::sync::atomic::Ordering::Release);
         inner.read_abort.notify_waiters();
+        #[cfg(windows)]
+        if matches!(inner.socket, Socket::NamedPipe(_)) {
+            return Ok(());
+        }
         inner
             .socket
-            .with_sock_ref(|sock| sock.shutdown(std::net::Shutdown::Read))
+            .with_sock_ref(|sock| sock.shutdown(std::net::Shutdown::Read))?
             .map_err(op("shutdown(SHUT_RD)"))
     }
 
@@ -602,6 +779,11 @@ impl TokioStream {
                 "peer credentials",
                 "not a Unix-domain socket",
             )),
+            #[cfg(windows)]
+            Socket::NamedPipe(_) => Err(KjIoError::other(
+                "peer credentials",
+                "not a Unix-domain socket",
+            )),
         }
     }
 
@@ -615,11 +797,15 @@ impl TokioStream {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::io::AsRawHandle;
             use std::os::windows::io::AsRawSocket;
-            // A live SOCKET fits in i64 (Windows handles fit in 32 bits); the bridge carries
-            // its bits verbatim.
-            #[allow(clippy::cast_possible_wrap, reason = "a live SOCKET fits in an i64")]
-            (self.inner.socket.as_borrowed_socket().as_raw_socket() as i64)
+            // A live HANDLE/SOCKET fits in i64; the bridge carries its bits verbatim.
+            let raw = match &self.inner.socket {
+                Socket::Tcp(s) => s.as_raw_socket() as u64,
+                Socket::NamedPipe(p) => p.as_raw_handle() as usize as u64,
+            };
+            #[allow(clippy::cast_possible_wrap, reason = "a live HANDLE/SOCKET fits in an i64")]
+            (raw as i64)
         }
     }
 }

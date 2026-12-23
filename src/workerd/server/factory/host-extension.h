@@ -8,17 +8,22 @@
 
 #include <kj/async-io.h>
 
-#if !_WIN32
 namespace workerd::server {
 
 class HostExtensionBroker final {
  public:
+#if _WIN32
+  HostExtensionBroker(kj::Own<kj::AsyncIoStream> stream, kj::TaskSet& tasks)
+      : stream(kj::mv(stream)),
+        tasks(tasks) {}
+#else
   HostExtensionBroker(kj::Own<kj::AsyncCapabilityStream> stream,
       kj::LowLevelAsyncIoProvider& lowLevelProvider,
       kj::TaskSet& tasks)
       : stream(kj::mv(stream)),
         lowLevelProvider(lowLevelProvider),
         tasks(tasks) {}
+#endif
 
   kj::Promise<kj::Own<kj::AsyncIoStream>> acquire(kj::String identity);
   kj::Promise<void> watchDisconnect();
@@ -30,11 +35,14 @@ class HostExtensionBroker final {
       kj::Own<kj::PromiseFulfiller<void>> done);
   kj::Promise<kj::Own<kj::AsyncIoStream>> acquireOne(kj::Array<byte> frame);
 
+#if _WIN32
+  kj::Own<kj::AsyncIoStream> stream;
+#else
   kj::Own<kj::AsyncCapabilityStream> stream;
   kj::LowLevelAsyncIoProvider& lowLevelProvider;
+#endif
   kj::TaskSet& tasks;
   kj::ForkedPromise<void> queue = kj::Promise<void>(kj::READY_NOW).fork();
 };
 
 }  // namespace workerd::server
-#endif

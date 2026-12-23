@@ -504,3 +504,36 @@ fn repl_process_wide_settings() {
     assert_eq!(repl.v8_flags, ["--expose-gc", "--jitless"]);
     assert_eq!(repl.config_file.as_deref(), Some("config.capnp"));
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_handle_flags_parse_and_reject_invalid() {
+    let Command::Serve { serve, .. } = parse(&[
+        "serve",
+        "c.capnp",
+        "--control-handle=12",
+        "--drain-handle=16",
+        "--host-extension-handle=20",
+    ])
+    .command
+    else {
+        panic!("expected serve")
+    };
+    assert_eq!(serve.control_handle, Some(12));
+    assert_eq!(serve.drain_handle, Some(16));
+    assert_eq!(serve.host_extension_handle, Some(20));
+
+    for flag in [
+        "--control-handle",
+        "--drain-handle",
+        "--host-extension-handle",
+    ] {
+        for bad in ["0", "18446744073709551615", "-1", "abc"] {
+            let arg = format!("{flag}={bad}");
+            assert!(
+                Main::try_parse_from(["workerd", "serve", "c.capnp", &arg]).is_err(),
+                "{arg}"
+            );
+        }
+    }
+}

@@ -132,9 +132,7 @@ class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
   bool containerShutdownStarted = false;
 
   kj::LowLevelAsyncIoProvider* hostExtensionIo = nullptr;
-#if !_WIN32
   kj::Maybe<kj::Own<HostExtensionBroker>> hostExtensionBroker;
-#endif
 
   // Background work no request owns: container cleanup, trace delivery, and the Rust server's
   // tasks (factory_spawn). Declared last, so that it is destroyed first: a task may hold anything

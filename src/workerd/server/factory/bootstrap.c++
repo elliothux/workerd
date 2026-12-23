@@ -172,7 +172,7 @@ void applyFactoryOptions(
   KJ_IF_SOME(path, from.pyodide_bundle_disk_cache_dir) {
     // Resolved as kj resolves paths, so `..` is taken lexically (`file/..` names the file's
     // directory).
-    auto dir = fs.getCurrentPath().eval(kj::str(path)).toNativeString(true);
+    auto dir = fs.getCurrentPath().evalNative(kj::str(path)).toNativeString(true);
     // The server takes the directory as UTF-8, which the working directory need not be.
     KJ_REQUIRE(!kj::encodeUtf16(dir).hadErrors,
         "--pyodide-bundle-disk-cache-dir does not resolve to a UTF-8 path", dir);
@@ -183,7 +183,7 @@ void applyFactoryOptions(
   python.loadSnapshotFromDisk = toKj(from.python_load_snapshot);
   KJ_IF_SOME(path, from.python_snapshot_dir) {
     python.snapshotDirectory =
-        fs.getRoot().tryOpenSubdir(fs.getCurrentPath().eval(kj::str(path)), kj::WriteMode::MODIFY);
+        fs.getRoot().tryOpenSubdir(fs.getCurrentPath().evalNative(kj::str(path)), kj::WriteMode::MODIFY);
   }
   options.testCompatibilityDateOverride = toKj(from.compat_date_override);
   options.defaultCompatibilityDate = toKj(from.default_compat_date);

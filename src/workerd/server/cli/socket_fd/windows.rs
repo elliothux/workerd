@@ -50,6 +50,60 @@ pub fn control_file(fd: u32) -> io::Result<std::fs::File> {
     inherited.try_clone_to_owned().map(std::fs::File::from)
 }
 
+/// Validates an inherited Win32 `HANDLE` integer without closing it on failure, returning the
+/// owned handle on success. Rejects `0`, `INVALID_HANDLE_VALUE`, handles that do not fit in
+/// `usize`, and `FILE_TYPE_UNKNOWN`. If `require_pipe` is true, also requires `FILE_TYPE_PIPE`.
+fn take_inherited_handle(
+    handle: u64,
+    require_pipe: bool,
+) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::OwnedHandle;
+    use std::os::windows::io::RawHandle;
+
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_PIPE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_UNKNOWN;
+    use windows_sys::Win32::Storage::FileSystem::GetFileType;
+
+    let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    if handle == 0 || handle == u64::MAX {
+        return Err(invalid("Handle must not be 0 or INVALID_HANDLE_VALUE."));
+    }
+    let raw_usize = usize::try_from(handle).map_err(|_| invalid("Handle value out of range."))?;
+    let raw = raw_usize as RawHandle;
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(invalid("Handle must not be INVALID_HANDLE_VALUE."));
+    }
+    // SAFETY: `GetFileType` queries the handle without taking ownership or modifying state.
+    let file_type = unsafe { GetFileType(raw) };
+    if file_type == FILE_TYPE_UNKNOWN {
+        return Err(invalid("Handle is invalid or has an unknown file type."));
+    }
+    if require_pipe && file_type != FILE_TYPE_PIPE {
+        return Err(invalid("Handle is not a pipe."));
+    }
+    // SAFETY: the handle was validated above and was inherited from the parent for this server to
+    // own; nothing else in this process owns or closes it.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// `--control-handle`: an inherited Win32 `HANDLE` the server writes its JSON events to.
+pub fn control_handle(handle: u64) -> io::Result<std::fs::File> {
+    take_inherited_handle(handle, false).map(std::fs::File::from)
+}
+
+/// `--drain-handle`: the read end of an inherited pipe whose EOF triggers a graceful drain.
+pub fn drain_handle(handle: u64) -> io::Result<std::fs::File> {
+    take_inherited_handle(handle, true).map(std::fs::File::from)
+}
+
+/// `--host-extension-handle`: an inherited overlapped bidirectional pipe `HANDLE` for the host
+/// extension broker.
+pub fn host_extension_handle(handle: u64) -> io::Result<std::os::windows::io::OwnedHandle> {
+    take_inherited_handle(handle, true)
+}
+
 /// Whether the socket is listening, or `None` where the provider cannot say (the server finds out
 /// at the first `accept()`). `Error::NotSocket` if `fd` is not a socket, closed handles included.
 #[expect(clippy::expect_used, reason = "the size of an i32 fits an i32")]

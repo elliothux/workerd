@@ -102,14 +102,35 @@ Cluster setup:
     };
 }
 
+#[cfg(windows)]
+macro_rules! windows_tool_options {
+    () => {
+        concat!(
+            "      --control-handle <handle>      Write events to inherited handle (JSON)\n",
+            "      --drain-handle <handle>        Drain when inherited pipe hits EOF\n",
+            "      --host-extension-handle <h>    Use inherited broker pipe handle\n",
+        )
+    };
+}
+
+#[cfg(not(windows))]
+macro_rules! windows_tool_options {
+    () => {
+        ""
+    };
+}
+
 macro_rules! tool_options {
     () => {
-        "\
+        concat!(
+            "\
 Tools:
       --control-fd <fd>              Write each socket's port to fd (JSON)
-      --host-extension-fd <fd>       Use an inherited Unix stream for the host extension broker
+      --host-extension-fd <fd>       Use inherited broker Unix socket
       --debug-port <addr>            Full-access debug RPC, for Miniflare
-"
+",
+            windows_tool_options!(),
+        )
     };
 }
 
@@ -199,7 +220,7 @@ Usage:
   workerd compile <config> > app     Build a self-contained binary
   workerd repl [config]              Evaluate JavaScript (experimental)
   workerd compatibility-catalog     Print the compiled compatibility catalog
-  workerd container-protocol-version Print the private native Container attachment protocol version
+  workerd container-protocol-version Print the Container attachment protocol
   workerd <command> -h               Its options, as in workerd serve -h
 
 Quick start:

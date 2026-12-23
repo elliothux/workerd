@@ -849,6 +849,11 @@ pub mod ffi {
 
         /// Consumes the validated Unix broker descriptor, including on error.
         unsafe fn factory_install_host_extension(factory: &WorkerFactory, fd: i32) -> Result<()>;
+        /// Consumes the validated Windows overlapped pipe handle, including on error.
+        unsafe fn factory_install_host_extension_handle(
+            factory: &WorkerFactory,
+            handle: u64,
+        ) -> Result<()>;
         /// Fails when the broker disconnects.
         async fn factory_watch_host_extension(factory: &WorkerFactory) -> Result<()>;
         /// Starts the inspector on `address` on its own thread; every isolate the factory
@@ -1477,4 +1482,16 @@ pub(crate) fn install_host_extension(
 
     // SAFETY: C++ takes ownership at entry, including on error.
     unsafe { ffi::factory_install_host_extension(factory, fd.into_raw_fd()) }.map_err(Into::into)
+}
+
+#[cfg(windows)]
+pub(crate) fn install_host_extension_handle(
+    factory: &ffi::WorkerFactory,
+    handle: std::os::windows::io::OwnedHandle,
+) -> crate::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+
+    let raw = handle.into_raw_handle() as usize as u64;
+    // SAFETY: C++ takes ownership at entry, including on error.
+    unsafe { ffi::factory_install_host_extension_handle(factory, raw) }.map_err(Into::into)
 }

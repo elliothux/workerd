@@ -72,11 +72,17 @@ pub struct RunOptions {
     pub socket_fds: HashMap<String, socket2::Socket>,
     /// `--inspector-addr`.
     pub inspector: Option<String>,
-    /// `--control-fd`: where the `listen` events go, one JSON object per line.
+    /// `--control-fd` / `--control-handle`: where the `listen` events go, one JSON object per line.
     pub control: Option<std::fs::File>,
+    /// `--drain-handle` (Windows): read end of an inherited pipe whose EOF triggers one drain.
+    #[cfg(windows)]
+    pub drain_handle: Option<std::fs::File>,
     /// The connected Unix socket duplicated for the host extension broker to own.
     #[cfg(unix)]
     pub host_extension: Option<std::os::fd::OwnedFd>,
+    /// The inherited overlapped Windows pipe handle owned by the host extension broker.
+    #[cfg(windows)]
+    pub host_extension: Option<std::os::windows::io::OwnedHandle>,
     /// `--debug-port`.
     pub debug_port: Option<String>,
     /// Where `serve` tells a person each socket's URL, unless a tool reads `--control-fd`.
@@ -482,25 +488,72 @@ async fn serve_listeners(listeners: &mut Listeners) -> Result<()> {
 /// `stopTimeoutMs` bounds all of it, from the end of the shutdown delay.
 pub async fn run(
     factory: Rc<Factory>,
-    options: RunOptions,
+    mut options: RunOptions,
     report: Reporter,
     drain: impl Stream<Item = ()>,
 ) -> Result<()> {
-    #[cfg(unix)]
-    let options = {
-        let mut options = options;
-        if let Some(fd) = options.host_extension.take() {
-            crate::bridge::install_host_extension(factory.raw(), fd)?;
-            let disconnected = std::pin::pin!(ffi::factory_watch_host_extension(factory.raw()));
-            let serving = std::pin::pin!(run_serving(Rc::clone(&factory), options, report, drain));
-            return match futures::future::select(disconnected, serving).await {
-                Either::Left((result, _)) => result.map_err(Into::into),
-                Either::Right((result, _)) => result,
-            };
-        }
-        options
+    #[cfg(windows)]
+    let drain = {
+        let pipe_drain = options.drain_handle.take().map(drain_from_pipe);
+        futures::stream::select(
+            drain,
+            futures::stream::iter(pipe_drain).flat_map(|stream| stream),
+        )
     };
+    #[cfg(unix)]
+    if let Some(fd) = options.host_extension.take() {
+        crate::bridge::install_host_extension(factory.raw(), fd)?;
+        let disconnected = std::pin::pin!(ffi::factory_watch_host_extension(factory.raw()));
+        let serving = std::pin::pin!(run_serving(Rc::clone(&factory), options, report, drain));
+        return match futures::future::select(disconnected, serving).await {
+            Either::Left((result, _)) => result.map_err(Into::into),
+            Either::Right((result, _)) => result,
+        };
+    }
+    #[cfg(windows)]
+    if let Some(handle) = options.host_extension.take() {
+        crate::bridge::install_host_extension_handle(factory.raw(), handle)?;
+        let disconnected = std::pin::pin!(ffi::factory_watch_host_extension(factory.raw()));
+        let serving = std::pin::pin!(run_serving(Rc::clone(&factory), options, report, drain));
+        return match futures::future::select(disconnected, serving).await {
+            Either::Left((result, _)) => result.map_err(Into::into),
+            Either::Right((result, _)) => result,
+        };
+    }
     run_serving(factory, options, report, drain).await
+}
+
+/// Emits one drain signal when the inherited `--drain-handle` pipe reaches EOF (or fails), then
+/// stays pending forever so it never re-triggers or cancels `shutdownDelayMs`.
+#[cfg(windows)]
+fn drain_from_pipe(mut file: std::fs::File) -> impl Stream<Item = ()> {
+    use std::io::ErrorKind;
+    use std::io::Read;
+
+    let (tx, rx) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let mut buf = [0u8; 64];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => break,
+                Err(e) => {
+                    tracing::error!("--drain-handle: {e}");
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    futures::stream::unfold(Some(rx), |rx| async move {
+        let Some(rx) = rx else {
+            return std::future::pending().await;
+        };
+        let _ = rx.await;
+        Some(((), None))
+    })
 }
 
 #[expect(clippy::too_many_lines, reason = "a server's life, from start to stop")]

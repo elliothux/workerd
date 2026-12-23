@@ -4,10 +4,16 @@
 
 #include "host-extension.h"
 
-#if !_WIN32
 #include <workerd/io/host-extension.capnp.h>
 
 #include <capnp/rpc-twoparty.h>
+
+#if _WIN32
+#include <kj-rs-io/async-io.h>
+
+#include <cstdint>
+#include <limits>
+#endif
 
 namespace workerd::server {
 
@@ -49,12 +55,40 @@ kj::Promise<void> HostExtensionBroker::acquireForCaller(kj::Array<byte> frame,
 
 kj::Promise<kj::Own<kj::AsyncIoStream>> HostExtensionBroker::acquireOne(kj::Array<byte> frame) {
   co_await stream->write(frame.asPtr());
+#if _WIN32
+  byte response[14];
+  // Reads exact 14 bytes (handling partial reads) and throws on premature EOF.
+  co_await stream->read(kj::arrayPtr(response));
+  KJ_REQUIRE(response[0] == 'O' && response[1] == 'C' && response[2] == 'H' && response[3] == 'W',
+      "invalid host extension broker response magic");
+  KJ_REQUIRE(response[4] == 1, "unsupported host extension broker response version");
+  byte status = response[5];
+  uint64_t handle = 0;
+  for (size_t i = 6; i < sizeof(response); ++i) {
+    handle = (handle << 8) | static_cast<uint64_t>(response[i]);
+  }
+  if (status != 0) {
+    KJ_REQUIRE(handle == 0, "invalid host extension broker error response");
+    switch (status) {
+      case 1:
+        KJ_FAIL_REQUIRE("host extension session unauthorized");
+      case 2:
+        KJ_FAIL_REQUIRE("host extension session unavailable");
+      default:
+        KJ_FAIL_REQUIRE("invalid host extension broker response status");
+    }
+  }
+  KJ_REQUIRE(handle != 0 && handle != std::numeric_limits<uint64_t>::max(),
+      "invalid host extension broker handle");
+  co_return kj_rs_io::wrapPipeHandle(handle);
+#else
   byte status;
   kj::OwnFd fd;
   auto result = co_await stream->tryReadWithFds(&status, 1, 1, &fd, 1);
   KJ_REQUIRE(result.byteCount == 1 && result.capCount == 1 && status == 0,
       "invalid host extension broker response");
   co_return lowLevelProvider.wrapSocketFd(kj::mv(fd));
+#endif
 }
 
 kj::Promise<void> HostExtensionBroker::watchDisconnect() {
@@ -193,4 +227,3 @@ kj::Own<IoChannelFactory::HostExtensionChannel> HostExtensionBroker::createSessi
 }
 
 }  // namespace workerd::server
-#endif

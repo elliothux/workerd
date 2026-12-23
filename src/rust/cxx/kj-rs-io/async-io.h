@@ -324,6 +324,16 @@ struct TokioAsyncIoContext {
 // the kj::setupAsyncIo() equivalent for the tokio loop. One per thread.
 TokioAsyncIoContext setupTokioAsyncIo();
 
+#if _WIN32
+// Takes ownership of an overlapped Windows pipe HANDLE (including on failure) and wraps it as a
+// kj::AsyncIoStream registered with the current thread's tokio runtime.
+kj::Own<kj::AsyncIoStream> wrapPipeHandle(uint64_t handle);
+
+// Connects strictly to \\.\pipe\open-compute-broker-<slug> (message-mode overlapped named pipe).
+// Rejects any slug outside [A-Za-z0-9][A-Za-z0-9_-]* (length 1..=128).
+kj::Promise<kj::Own<kj::AsyncIoStream>> connectBrokerPipe(kj::StringPtr slug);
+#endif
+
 // Watches files for changes: kj-rs-io's watcher (watcher.rs, Rust over the `notify` crate --
 // inotify on Linux, FSEvents on macOS, ReadDirectoryChangesW on Windows) behind a C++ interface.
 // It watches each file's directory and judges changes by re-stamping the files, so replaced,

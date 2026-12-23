@@ -37,7 +37,11 @@ struct StandaloneIsolateLimitEnforcer::StartupScope final {
     auto turnEnd = enforcer.watchdog.clock().currentThreadCpu();
     auto delta = turnEnd - turnStart;
     enforcer.watchdog.finishTurn(token, delta);
-    if (delta > enforcer.startupCpuLimit) {
+    auto violation = enforcer.isolateState->violation();
+    if (violation == StandaloneLimitViolation::MEMORY) {
+      limitErrorOrTime =
+          enforcer.isolateState->takeCondemnedException(StandaloneLimitViolation::MEMORY);
+    } else if (violation == StandaloneLimitViolation::CPU || delta >= enforcer.startupCpuLimit) {
       // Terminated by the watchdog (or a boundary-exact overrun): the startup fails
       // permanently with the stable CPU-limit exception.
       limitErrorOrTime =

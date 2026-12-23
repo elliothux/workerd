@@ -177,6 +177,13 @@ impl Dialer {
                 Socket::Tcp(stream) => stream.into(),
                 #[cfg(unix)]
                 Socket::Unix(stream) => stream.into(),
+                #[cfg(windows)]
+                Socket::NamedPipe(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "named pipes are not supported for outbound services",
+                    ));
+                }
             }
         };
         match &self.tls {

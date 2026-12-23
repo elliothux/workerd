@@ -628,7 +628,8 @@ jsg::Promise<jsg::JsRef<jsg::JsUint8Array>> HostExtensionPort::call(
   }
 
   auto bytes = kj::heapArray<byte>(payload.asArrayPtr());
-  return ioctx.awaitIo(js, capability->call(method, kj::mv(bytes)),
+  auto promise = capability->call(method, kj::mv(bytes));
+  return ioctx.awaitIo(js, kj::mv(promise),
       [capability = kj::mv(capability)](jsg::Lock& js, kj::Array<byte> response) mutable {
     JSG_REQUIRE(
         response.size() <= MAX_PAYLOAD, RangeError, "Host extension response is too large.");

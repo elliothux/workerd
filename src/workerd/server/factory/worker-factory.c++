@@ -28,6 +28,10 @@
 #include <workerd/util/strings.h>
 #include <workerd/util/use-perfetto-categories.h>
 
+#if _WIN32
+#include <kj-rs-io/async-io.h>
+#endif
+
 #include <capnp/compat/json.h>
 #include <kj/encoding.h>
 #include <kj/map.h>
@@ -148,28 +152,32 @@ void factory_install_host_extension(const WorkerFactory& factory, int32_t fd) {
   auto stream = provider.wrapUnixSocketFd(kj::mv(ownedFd));
   impl.hostExtensionBroker = kj::heap<HostExtensionBroker>(kj::mv(stream), provider, impl.tasks);
 #else
-  KJ_FAIL_REQUIRE("host extensions are not supported on Windows");
+  KJ_FAIL_REQUIRE("host extension descriptors are not supported on Windows");
+#endif
+}
+
+void factory_install_host_extension_handle(const WorkerFactory& factory, uint64_t handle) {
+#if _WIN32
+  // Wrap first so any validation error below still closes the transferred handle.
+  auto stream = kj_rs_io::wrapPipeHandle(handle);
+  auto& impl = factory.getImpl();
+  KJ_REQUIRE(impl.hostExtensionBroker == kj::none, "host extension broker already configured");
+  impl.hostExtensionBroker = kj::heap<HostExtensionBroker>(kj::mv(stream), impl.tasks);
+#else
+  KJ_FAIL_REQUIRE("host extension handles are only supported on Windows");
 #endif
 }
 
 kj::Promise<void> factory_watch_host_extension(const WorkerFactory& factory) {
-#if !_WIN32
   return KJ_REQUIRE_NONNULL(
       factory.getImpl().hostExtensionBroker, "host extension broker is not configured")
       ->watchDisconnect();
-#else
-  KJ_FAIL_REQUIRE("host extensions are not supported on Windows");
-#endif
 }
 
 kj::Own<IoChannelFactory::HostExtensionChannel> WorkerFactory::createHostExtensionSession(
     kj::String identity) const {
-#if !_WIN32
   return KJ_REQUIRE_NONNULL(impl->hostExtensionBroker, "host extension broker is not configured")
       ->createSession(kj::mv(identity));
-#else
-  KJ_FAIL_REQUIRE("host extensions are not supported on Windows");
-#endif
 }
 
 WorkerFactory::~WorkerFactory() noexcept(false) = default;
@@ -1866,12 +1874,15 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   kj::Function<ExportPolicy(jsg::Lock&, const Worker::Api&, v8::Local<v8::Object>)> compileBindings;
   KJ_IF_SOME(index, configService) {
     if (spec.has_host_extension_factory) {
-#if !_WIN32
       impl->hasHostExtensionFactory = factory.hostExtensionBroker != kj::none;
-#endif
       if (!impl->hasHostExtensionFactory) {
-        errorReporter.addError(
-            kj::str("Host extension factory binding requires --host-extension-fd."));
+        errorReporter.addError(kj::str(
+#if _WIN32
+            "Host extension factory binding requires --host-extension-handle."
+#else
+            "Host extension factory binding requires --host-extension-fd."
+#endif
+            ));
       }
     }
     auto conf = factory.config.getServices()[index].getWorker();

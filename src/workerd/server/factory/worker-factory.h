@@ -532,6 +532,7 @@ inline uint64_t actor_predecessor_rejected_detail_id() {
 }
 
 void factory_install_host_extension(const WorkerFactory& factory, int32_t fd);
+void factory_install_host_extension_handle(const WorkerFactory& factory, uint64_t handle);
 kj::Promise<void> factory_watch_host_extension(const WorkerFactory& factory);
 
 uint16_t factory_start_inspector(const WorkerFactory& factory, ::rust::Str address);

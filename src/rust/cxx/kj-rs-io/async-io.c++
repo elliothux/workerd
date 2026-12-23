@@ -679,6 +679,19 @@ TokioAsyncIoContext setupTokioAsyncIo() {
   return TokioAsyncIoContext();
 }
 
+#if _WIN32
+kj::Own<kj::AsyncIoStream> wrapPipeHandle(uint64_t handle) {
+  return kj::heap<TokioAsyncIoStream>(wrap_pipe_handle(handle));
+}
+
+kj::Promise<kj::Own<kj::AsyncIoStream>> connectBrokerPipe(kj::StringPtr slug) {
+  return started(connect_broker_pipe(::rust::Str(slug.begin(), slug.size()))
+                     .then([](::rust::Box<TokioStream> stream) -> kj::Own<kj::AsyncIoStream> {
+    return kj::heap<TokioAsyncIoStream>(kj::mv(stream));
+  }));
+}
+#endif
+
 // =======================================================================================
 // FileWatcher
 

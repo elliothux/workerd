@@ -227,6 +227,8 @@ mod bridge {
         // under TAKE_OWNERSHIP (KJ's contract): hence `unsafe`.
         unsafe fn wrap_socket_fd(handle: i64, flags: u32) -> Result<Box<TokioStream>>;
         unsafe fn wrap_listen_fd(handle: i64, flags: u32) -> Result<Box<TokioListener>>;
+        unsafe fn wrap_pipe_handle(handle: u64) -> Result<Box<TokioStream>>;
+        async fn connect_broker_pipe(slug: &str) -> Result<Box<TokioStream>>;
 
         fn ignore_sigpipe_once() -> Result<()>;
 
@@ -317,12 +319,14 @@ pub unsafe fn stream_read_with_fds(
         };
     }
     #[cfg(windows)]
-    async move {
+    {
         let _ = (stream, buf, min_bytes, max_fds);
-        Err(KjIoError::other(
-            "recvmsg()",
-            "capability streams are unavailable on Windows",
-        ))
+        async move {
+            Err(KjIoError::other(
+                "recvmsg()",
+                "capability streams are unavailable on Windows",
+            ))
+        }
     }
 }
 
@@ -656,6 +660,129 @@ pub unsafe fn wrap_listen_fd(handle: i64, flags: u32) -> Result<Box<TokioListene
     // Safety: forwarded from this function's contract.
     let socket = unsafe { prepare_socket(handle, flags) }?;
     crate::net::wrap_listener(socket)
+}
+
+/// Validates and takes ownership of an overlapped Windows pipe `HANDLE`, registering it with the
+/// current tokio loop runtime as a [`TokioStream`]. Always consumes ownership of a valid handle,
+/// including on registration failure.
+///
+/// # Safety
+///
+/// `handle` must be an open overlapped pipe handle exclusively owned by the caller (not already
+/// associated with an I/O completion port and without `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
+pub unsafe fn wrap_pipe_handle(handle: u64) -> Result<Box<TokioStream>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle;
+        use std::os::windows::io::OwnedHandle;
+        use std::os::windows::io::RawHandle;
+
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_PIPE;
+        use windows_sys::Win32::Storage::FileSystem::GetFileType;
+
+        if handle == 0 || handle == u64::MAX {
+            return Err(KjIoError::other(
+                "wrapPipeHandle",
+                format!("invalid pipe handle: {handle}"),
+            ));
+        }
+        let raw_usize = usize::try_from(handle).map_err(|_| {
+            KjIoError::other("wrapPipeHandle", format!("invalid pipe handle: {handle}"))
+        })?;
+        let raw = raw_usize as RawHandle;
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(KjIoError::other("wrapPipeHandle", "invalid pipe handle"));
+        }
+        // Safety: caller guarantees `handle` is an open owned handle; wrap it immediately so any
+        // error below closes it cleanly.
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let file_type = unsafe { GetFileType(raw) };
+        if file_type != FILE_TYPE_PIPE {
+            return Err(KjIoError::other(
+                "wrapPipeHandle",
+                format!("expected a pipe handle (GetFileType={file_type})"),
+            ));
+        }
+        crate::ensure_loop_thread()?;
+        let raw = std::os::windows::io::IntoRawHandle::into_raw_handle(owned);
+        // Safety: `owned` transferred sole ownership of a validated pipe handle; if
+        // `PollEvented::new` fails inside `from_raw_handle`, tokio drops and closes the handle.
+        let pipe = unsafe { tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(raw) }
+            .map_err(op("NamedPipeClient::from_raw_handle"))?;
+        Ok(Box::new(TokioStream::new(crate::stream::Socket::NamedPipe(
+            pipe,
+        ))?))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = handle;
+        Err(KjIoError::other(
+            "wrapPipeHandle",
+            "Windows named pipes are unavailable on this platform",
+        ))
+    }
+}
+
+/// Validates `slug` strictly and connects to `\\.\pipe\open-compute-broker-<slug>` using tokio's
+/// overlapped message-mode named pipe client (supporting zero-length `WriteFile` half-close per
+/// go-winio). Retries `ERROR_PIPE_BUSY` for a bounded window.
+pub fn connect_broker_pipe(slug: &str) -> impl Future<Output = Result<Box<TokioStream>>> + use<> {
+    let slug = slug.to_owned();
+    async move {
+        #[cfg(windows)]
+        {
+            use std::time::Duration;
+            use std::time::Instant;
+
+            use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+            use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+            let valid_slug = !slug.is_empty()
+                && slug.len() <= 128
+                && slug.as_bytes()[0].is_ascii_alphanumeric()
+                && slug
+                    .as_bytes()
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
+            if !valid_slug {
+                return Err(KjIoError::other(
+                    "connectBrokerPipe",
+                    "invalid Windows container broker pipe slug",
+                ));
+            }
+            crate::ensure_loop_thread()?;
+            let path = format!(r"\\.\pipe\open-compute-broker-{slug}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let pipe = loop {
+                match tokio::net::windows::named_pipe::ClientOptions::new()
+                    .pipe_mode(tokio::net::windows::named_pipe::PipeMode::Message)
+                    .security_qos_flags(SECURITY_IDENTIFICATION)
+                    .open(&path)
+                {
+                    Ok(client) => break client,
+                    Err(e)
+                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                            && Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(e) => return Err(op("CreateFileW(named_pipe)")(e)),
+                }
+            };
+            Ok(Box::new(TokioStream::new(crate::stream::Socket::NamedPipe(
+                pipe,
+            ))?))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = slug;
+            Err(KjIoError::other(
+                "connectBrokerPipe",
+                "Windows named pipes are unavailable on this platform",
+            ))
+        }
+    }
 }
 
 // ======================================================================================

@@ -111,3 +111,180 @@ fn prepare_fd_applies_kj_flags() {
         "owned: closed on drop"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn wrap_pipe_handle_rejects_invalid_and_non_pipe_handles() {
+    use std::os::windows::io::IntoRawHandle;
+    // Safety: rejected before constructing an OwnedHandle.
+    assert!(unsafe { wrap_pipe_handle(0) }.is_err());
+    assert!(unsafe { wrap_pipe_handle(u64::MAX) }.is_err());
+
+    let path = std::env::temp_dir().join(format!("oc-not-a-pipe-{}", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    let raw = file.into_raw_handle() as usize as u64;
+    // Safety: `into_raw_handle` transferred ownership; `wrap_pipe_handle` closes it on error.
+    let err = unsafe { wrap_pipe_handle(raw) };
+    let _ = std::fs::remove_file(&path);
+    assert!(err.is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn connect_broker_pipe_validates_slug_and_roundtrips_byte_and_message_modes() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::IntoRawHandle;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::windows::named_pipe::PipeMode;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let long_slug = "a".repeat(129);
+    for bad in [
+        "",
+        "../foo",
+        "foo/bar",
+        "foo\\bar",
+        "-leading",
+        "a.b",
+        "a b",
+        "a\0b",
+        long_slug.as_str(),
+    ] {
+        assert!(
+            rt.block_on(connect_broker_pipe(bad)).is_err(),
+            "slug {bad:?} should be rejected"
+        );
+    }
+
+    // 1. Message-mode broker pipe: immediate back-to-back write_all + shutdown_write emits
+    // zero-length EOF marker without sleeping, repeated shutdown_write is idempotent, and writes
+    // after shutdown_write fail.
+    let broker_slug = format!("test-msg-{}", std::process::id());
+    let broker_addr = format!(r"\\.\pipe\open-compute-broker-{broker_slug}");
+    let _ = std::thread::spawn(move || {
+        let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .pipe_mode(PipeMode::Message)
+                .create(&broker_addr)
+                .unwrap();
+            let client = connect_broker_pipe(&broker_slug).await.unwrap();
+            server.connect().await.unwrap();
+            let server_task = tokio::spawn(async move {
+                let mut buf = [0u8; 8];
+                let n1 = server.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n1], b"ping");
+                let n2 = server.read(&mut buf).await.unwrap();
+                assert_eq!(n2, 0, "zero-length message observed as 0-byte read");
+                server.write_all(b"pong").await.unwrap();
+            });
+            client.write_all(b"ping").await.unwrap();
+            crate::stream::stream_shutdown_write(&client).unwrap();
+            crate::stream::stream_shutdown_write(&client).unwrap();
+            assert!(client.write_all(b"after").await.is_err());
+            let mut reply = [MaybeUninit::<u8>::uninit(); 4];
+            let n = client.try_read_min(&mut reply, 4).await.unwrap();
+            assert_eq!(n, 4);
+            // Safety: 4 bytes initialized by try_read_min.
+            let bytes = unsafe { std::slice::from_raw_parts(reply.as_ptr().cast::<u8>(), 4) };
+            assert_eq!(bytes, b"pong");
+            server_task.await.unwrap();
+        })
+    })
+    .join()
+    .unwrap();
+
+    // 1b. Message-mode broker pipe >4 KiB write roundtrip arrives intact (4 KiB chunking avoids
+    // mio-1.2.2 ERROR_MORE_DATA truncation) with immediate shutdown_write.
+    let big_slug = format!("test-msg-big-{}", std::process::id());
+    let big_addr = format!(r"\\.\pipe\open-compute-broker-{big_slug}");
+    let _ = std::thread::spawn(move || {
+        let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .pipe_mode(PipeMode::Message)
+                .create(&big_addr)
+                .unwrap();
+            let client = connect_broker_pipe(&big_slug).await.unwrap();
+            server.connect().await.unwrap();
+            let payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+            let expected = payload.clone();
+            let server_task = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut received = Vec::new();
+                loop {
+                    let n = server.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&buf[..n]);
+                }
+                assert_eq!(received, expected, "16 KiB message-pipe payload intact");
+                server.write_all(b"done").await.unwrap();
+            });
+            client.write_all(&payload).await.unwrap();
+            crate::stream::stream_shutdown_write(&client).unwrap();
+            let mut reply = [MaybeUninit::<u8>::uninit(); 4];
+            let n = client.try_read_min(&mut reply, 4).await.unwrap();
+            assert_eq!(n, 4);
+            // Safety: 4 bytes initialized by try_read_min.
+            let bytes = unsafe { std::slice::from_raw_parts(reply.as_ptr().cast::<u8>(), 4) };
+            assert_eq!(bytes, b"done");
+            server_task.await.unwrap();
+        })
+    })
+    .join()
+    .unwrap();
+
+    // 2. Byte-mode wrapped pipe handle: roundtrip works, shutdown_write fails explicitly.
+    let byte_addr = format!(r"\\.\pipe\open-compute-byte-test-{}", std::process::id());
+    let _ = std::thread::spawn(move || {
+        let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .pipe_mode(PipeMode::Byte)
+                .create(&byte_addr)
+                .unwrap();
+            let raw_client = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)
+                .open(&byte_addr)
+                .unwrap()
+                .into_raw_handle() as usize as u64;
+            let client = unsafe { wrap_pipe_handle(raw_client) }.unwrap();
+            server.connect().await.unwrap();
+            let server_task = tokio::spawn(async move {
+                let mut buf = [0u8; 2];
+                server.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"hi");
+                server.write_all(b"ok").await.unwrap();
+            });
+            client.write_all(b"hi").await.unwrap();
+            let shutdown_err = crate::stream::stream_shutdown_write(&client);
+            assert!(
+                shutdown_err.is_err(),
+                "byte-mode pipe must reject shutdownWrite"
+            );
+            let mut reply = [MaybeUninit::<u8>::uninit(); 2];
+            let n = client.try_read_min(&mut reply, 2).await.unwrap();
+            assert_eq!(n, 2);
+            // Safety: 2 bytes initialized by try_read_min.
+            let bytes = unsafe { std::slice::from_raw_parts(reply.as_ptr().cast::<u8>(), 2) };
+            assert_eq!(bytes, b"ok");
+            server_task.await.unwrap();
+        })
+    })
+    .join()
+    .unwrap();
+}
