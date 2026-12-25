@@ -40,7 +40,8 @@ jobs:
           '[{"runner":"ubuntu-24.04","target":"linux-x64","config":"release_linux_x64"},
           {"runner":"ubuntu-24.04-arm","target":"linux-arm64","config":"release_linux_arm64"},
           {"runner":"macos-26","target":"darwin-arm64","config":"release_macos_arm64"},
-          {"runner":"macos-26","target":"darwin-x64","config":"release_macos_cross_x86_64"}]') }}
+          {"runner":"macos-26","target":"darwin-x64","config":"release_macos_cross_x86_64"},
+          {"runner":"windows-2025","target":"windows-x64","config":"release_windows"}]') }}
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -129,7 +130,7 @@ jobs:
               main()
           PYTHON
       - uses: ./.github/actions/setup-runner
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' || runner.os == 'Windows'
         with:
           GOOGLESOURCE_COOKIE: ''
       - name: Configure macOS linker
@@ -139,8 +140,10 @@ jobs:
           sudo ln -s -f "$(brew --prefix lld)/bin/ld64.lld" /usr/local/bin/ld64.lld
           echo "build:macos --config=macos_lld_icf" >> .bazelrc
       - name: Check Tokio I/O graph
+        if: runner.os != 'Windows'
         run: ./build/rust_io_graph_check.sh --config=${{ matrix.config }}
       - name: Check native Tokio Rust style and lints
+        if: runner.os != 'Windows'
         run: >-
           bazel build //src/rust/cxx/kj-rs-tokio
           --strip=always
@@ -183,6 +186,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Qualify native Container callbacks and attachment
+        if: runner.os != 'Windows'
         run: >-
           bazel test
           //src/workerd/server:host-container-test@
@@ -198,6 +202,7 @@ jobs:
           --@rules_rust//:extra_exec_rustc_flags=-Cstrip=none
           --test_output=errors
       - name: Qualify Tokio reactor fairness and native I/O
+        if: runner.os != 'Windows'
         run: >-
           bazel test
           //src/rust/...
@@ -214,6 +219,7 @@ jobs:
           --@rules_rust//:extra_exec_rustc_flags=-Cstrip=none
           --test_output=errors
       - name: Qualify Root ownership across native Container executions
+        if: runner.os != 'Windows'
         env:
           BAZEL_CONFIG: ${{ matrix.config }}
         run: |
@@ -256,6 +262,16 @@ jobs:
           subprocess.run(["bazel", "test", "//src/workerd/server:server-test@", *flags,
                           *["--test_arg=" + value for value in filters], "--test_output=all"], check=True)
           PYTHON
+      - name: Qualify Windows native I/O and Container client
+        if: runner.os == 'Windows'
+        run: >-
+          bazel test
+          //src/rust/cxx/kj-rs-io:kj-rs-io_test
+          //src/workerd/server:container-client-test@
+          --strip=always
+          --config=${{ matrix.config }}
+          --@rules_rust//:extra_exec_rustc_flags=-Cstrip=none
+          --test_output=errors
       - name: Record inputs
         env:
           BAZEL_CONFIG: ${{ matrix.config }}
@@ -265,6 +281,17 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           binary=bazel-bin/src/workerd/server/workerd
+          if [ "$RUNNER_OS" = Windows ]; then
+            binary="${binary}.exe"
+          fi
+          sha256_cmd=(shasum -a 256)
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256_cmd=(sha256sum)
+          fi
+          py_cmd=python3
+          if ! command -v python3 >/dev/null 2>&1; then
+            py_cmd=python
+          fi
           case "$TARGET" in
             linux-x64)
               test "$(uname -m)" = x86_64
@@ -280,26 +307,143 @@ jobs:
               if [ "$TARGET" = darwin-x64 ]; then expected_arch=x86_64; fi
               test "$(lipo -archs "$binary")" = "$expected_arch"
               ;;
+            windows-x64)
+              "$py_cmd" - "$binary" <<'PYTHON'
+          import struct
+          import sys
+          from pathlib import Path
+
+          FORBIDDEN = {
+              "vcruntime140",
+              "vcruntime140_1",
+              "msvcp140",
+              "msvcp140_1",
+              "msvcp140_2",
+              "concrt140",
+              "vccorlib140",
+              "ucrtbased",
+              "vcruntime140d",
+              "msvcp140d",
+          }
+
+          data = Path(sys.argv[1]).read_bytes()
+          if data[:2] != b"MZ":
+              raise SystemExit("Not a PE binary: missing MZ header")
+          pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+          if data[pe_offset:pe_offset + 4] != b"PE\0\0":
+              raise SystemExit("Not a PE binary: missing PE signature")
+          machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, pe_offset + 4)
+          if machine != 0x8664:
+              raise SystemExit(f"Unexpected PE machine: 0x{machine:04x} (expected 0x8664 AMD64)")
+          opt_off = pe_offset + 24
+          magic = struct.unpack_from("<H", data, opt_off)[0]
+          if magic != 0x20B:
+              raise SystemExit(f"Unexpected PE optional header magic: 0x{magic:04x} (expected 0x20b PE32+)")
+          image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+          size_of_headers = struct.unpack_from("<I", data, opt_off + 60)[0]
+          num_rva_and_sizes = struct.unpack_from("<I", data, opt_off + 108)[0]
+          dd_off = opt_off + 112
+          sections = []
+          sec_base = opt_off + opt_size
+          for i in range(num_sections):
+              off = sec_base + i * 40
+              virtual_size, virtual_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, off + 8)
+              sections.append((virtual_addr, virtual_size, raw_ptr, raw_size))
+
+          def rva_to_offset(rva):
+              if rva < size_of_headers and rva < len(data):
+                  return rva
+              for va, vsize, rptr, rsize in sections:
+                  span = max(vsize, rsize)
+                  if va <= rva < va + span:
+                      rel = rva - va
+                      if rel < rsize and rptr + rel < len(data):
+                          return rptr + rel
+                      return None
+              return None
+
+          def read_cstr(rva):
+              off = rva_to_offset(rva)
+              if off is None:
+                  raise SystemExit(f"Invalid RVA in PE import table: 0x{rva:x}")
+              end = data.find(b"\0", off)
+              if end == -1:
+                  raise SystemExit(f"Unterminated import DLL name at RVA 0x{rva:x}")
+              return data[off:end].decode("ascii", errors="strict")
+
+          def data_dir(index):
+              if index >= num_rva_and_sizes:
+                  return (0, 0)
+              return struct.unpack_from("<II", data, dd_off + index * 8)
+
+          imports = []
+          imp_rva, imp_size = data_dir(1)
+          if imp_rva and imp_size:
+              off = rva_to_offset(imp_rva)
+              if off is None:
+                  raise SystemExit(f"Invalid import directory RVA: 0x{imp_rva:x}")
+              limit = min(len(data), off + imp_size)
+              while off + 20 <= limit:
+                  desc = struct.unpack_from("<IIIII", data, off)
+                  if not any(desc):
+                      break
+                  if desc[3]:
+                      imports.append(("standard", read_cstr(desc[3])))
+                  off += 20
+
+          delay_rva, delay_size = data_dir(13)
+          if delay_rva and delay_size:
+              off = rva_to_offset(delay_rva)
+              if off is None:
+                  raise SystemExit(f"Invalid delay-load directory RVA: 0x{delay_rva:x}")
+              limit = min(len(data), off + delay_size)
+              while off + 32 <= limit:
+                  desc = struct.unpack_from("<IIIIIIII", data, off)
+                  if not any(desc):
+                      break
+                  attrs, name_ref = desc[0], desc[1]
+                  if name_ref:
+                      rva = name_ref if (attrs & 1) else (name_ref - image_base)
+                      imports.append(("delay-load", read_cstr(rva)))
+                  off += 32
+
+          print(f"PE machine: 0x{machine:04x} (AMD64)")
+          bad = []
+          for kind, name in sorted(set(imports)):
+              print(f"import ({kind}): {name}")
+              stem = name.lower()
+              if stem.endswith(".dll"):
+                  stem = stem[:-4]
+              if stem in FORBIDDEN:
+                  bad.append(f"{kind}:{name}")
+          if bad:
+              raise SystemExit("Forbidden MSVC redistributable DLL imports: " + ", ".join(bad))
+          PYTHON
+              ;;
             *) exit 1 ;;
           esac
-          "$binary" --version > workerd-version.stdout 2> workerd-version.stderr
+          "$binary" --version | tr -d '\r' > workerd-version.stdout 2> workerd-version.stderr
           test ! -s workerd-version.stderr
-          printf 'workerd %s\n' "$(cat src/workerd/io/release-version.txt)" | cmp - workerd-version.stdout
+          printf 'workerd %s\n' "$(tr -d '\r' < src/workerd/io/release-version.txt)" | cmp - workerd-version.stdout
           {
             printf 'source-revision %s\nworkflow-revision %s\ntarget %s\nbazel-config %s\n' \
               "$(git rev-parse HEAD)" "$GITHUB_SHA" "$TARGET" "$BAZEL_CONFIG"
             bazel --version
-            file "$binary"
+            if command -v file >/dev/null 2>&1; then
+              file "$binary"
+            fi
             cat workerd-version.stdout
-            shasum -a 256 "$binary" .bazelversion .bazelrc MODULE.bazel.lock
+            "${sha256_cmd[@]}" "$binary" .bazelversion .bazelrc MODULE.bazel.lock
             if [ "$RUNNER_OS" = Linux ]; then
               cat glibc-baseline.txt
-              shasum -a 256 build/deps/llvm.MODULE.bazel
+              "${sha256_cmd[@]}" build/deps/llvm.MODULE.bazel
               readelf --string-dump=.comment "$binary"
-            else
+            elif [ "$RUNNER_OS" = macOS ]; then
               xcrun --show-sdk-version
               xcrun clang --version
               /usr/local/bin/ld64.lld --version
+            else
+              "/c/Program Files/LLVM/bin/clang-cl.exe" --version
             fi
           } > build-inputs.txt
           if [ "$RECOVER_R23" = true ]; then
@@ -307,28 +451,40 @@ jobs:
           fi
       - name: Verify private Container protocol
         run: |
-          bazel-bin/src/workerd/server/workerd container-protocol-version > container-protocol.stdout 2> container-protocol.stderr
+          binary=bazel-bin/src/workerd/server/workerd
+          if [ "$RUNNER_OS" = Windows ]; then
+            binary="${binary}.exe"
+          fi
+          "$binary" container-protocol-version | tr -d '\r' > container-protocol.stdout 2> container-protocol.stderr
           test ! -s container-protocol.stderr
           printf 'open-compute-container-protocol-v4\n' > container-protocol.expected
           cmp container-protocol.expected container-protocol.stdout
           cat container-protocol.stdout >> build-inputs.txt
       - name: Record compatibility catalog
         run: |
-          bazel-bin/src/workerd/server/workerd compatibility-catalog > compatibility-catalog.json 2> compatibility-catalog.stderr
+          binary=bazel-bin/src/workerd/server/workerd
+          if [ "$RUNNER_OS" = Windows ]; then
+            binary="${binary}.exe"
+          fi
+          sha256_cmd=(shasum -a 256)
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256_cmd=(sha256sum)
+          fi
+          "$binary" compatibility-catalog | tr -d '\r' > compatibility-catalog.json 2> compatibility-catalog.stderr
           test ! -s compatibility-catalog.stderr
-          bazel-bin/src/workerd/server/workerd compatibility-catalog > compatibility-catalog.second.json
+          "$binary" compatibility-catalog | tr -d '\r' > compatibility-catalog.second.json
           cmp compatibility-catalog.json compatibility-catalog.second.json
-          if bazel-bin/src/workerd/server/workerd compatibility-catalog unexpected > compatibility-catalog.unexpected.stdout 2> compatibility-catalog.unexpected.stderr; then
+          if "$binary" compatibility-catalog unexpected > compatibility-catalog.unexpected.stdout 2> compatibility-catalog.unexpected.stderr; then
             exit 1
           fi
           test ! -s compatibility-catalog.unexpected.stdout
           test -s compatibility-catalog.unexpected.stderr
-          shasum -a 256 compatibility-catalog.json >> build-inputs.txt
+          "${sha256_cmd[@]}" compatibility-catalog.json >> build-inputs.txt
       - uses: actions/upload-artifact@v7
         with:
           name: workerd-${{ matrix.target }}
           path: |
-            bazel-bin/src/workerd/server/workerd
+            bazel-bin/src/workerd/server/workerd${{ runner.os == 'Windows' && '.exe' || '' }}
             build-inputs.txt
             compatibility-catalog.json
           if-no-files-found: error
@@ -430,20 +586,24 @@ jobs:
           set -euo pipefail
           [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-open-compute-[A-Za-z0-9._-]+$ ]]
           mapfile -t catalogs < <(find artifacts -name compatibility-catalog.json -type f | sort)
-          test "${#catalogs[@]}" -eq 4
+          test "${#catalogs[@]}" -eq 5
           for catalog in "${catalogs[@]:1}"; do
             cmp "${catalogs[0]}" "$catalog"
           done
           mkdir release
           cp "${catalogs[0]}" release/compatibility-catalog.json
-          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64 windows-x64; do
             binary="artifacts/workerd-$target/bazel-bin/src/workerd/server/workerd"
-            test -f "$binary"
             case "$target" in
               darwin-x64) archive=workerd-darwin-64.gz ;;
               linux-x64) archive=workerd-linux-64.gz ;;
+              windows-x64)
+                binary="${binary}.exe"
+                archive=workerd-windows-64.gz
+                ;;
               *) archive="workerd-$target.gz" ;;
             esac
+            test -f "$binary"
             gzip -9n -c "$binary" > "release/$archive"
             cp "artifacts/workerd-$target/build-inputs.txt" "release/build-inputs-$target.txt"
           done
@@ -468,13 +628,15 @@ jobs:
           release/workerd-darwin-64.gz \
           release/workerd-linux-arm64.gz \
           release/workerd-linux-64.gz \
+          release/workerd-windows-64.gz \
           release/compatibility-catalog.json \
           release/build-inputs-darwin-arm64.txt \
           release/build-inputs-darwin-x64.txt \
           release/build-inputs-linux-arm64.txt \
           release/build-inputs-linux-x64.txt \
+          release/build-inputs-windows-x64.txt \
           release/SHA256SUMS \
           "${target_args[@]}" \
           --draft="$DRAFT" \
           --title "$RELEASE" \
-          --notes "Four-platform open-compute workerd build from $release_source_revision."
+          --notes "Five-platform open-compute workerd build from $release_source_revision."

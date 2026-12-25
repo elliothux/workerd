@@ -54,6 +54,10 @@ class MachCpuClock final {
     return static_cast<uint64_t>(mach_thread_self());
   }
 
+  uint64_t threadIdForCapture(uint64_t handle) const {
+    return handle;
+  }
+
   void releaseCapture(uint64_t handle) const {
     mach_port_deallocate(mach_task_self(), static_cast<mach_port_t>(handle));
   }
@@ -103,6 +107,10 @@ class Win32CpuClock final {
       return 0;
     }
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(realHandle));
+  }
+
+  uint64_t threadIdForCapture(uint64_t) const {
+    return static_cast<uint64_t>(GetCurrentThreadId());
   }
 
   void releaseCapture(uint64_t handle) const {
@@ -182,6 +190,10 @@ class PthreadCpuClock final {
     return handle;
   }
 
+  uint64_t threadIdForCapture(uint64_t handle) const {
+    return handle;
+  }
+
   void releaseCapture(uint64_t) const {}
 
  private:
@@ -207,6 +219,9 @@ class RealThreadCpuClock final: public ThreadCpuClock {
   }
   uint64_t captureCurrentThread() const override {
     return impl.captureCurrentThread();
+  }
+  uint64_t threadIdForCapture(uint64_t handle) const override {
+    return impl.threadIdForCapture(handle);
   }
   void releaseCapture(uint64_t handle) const override {
     impl.releaseCapture(handle);

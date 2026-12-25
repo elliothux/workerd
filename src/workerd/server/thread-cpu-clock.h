@@ -39,6 +39,17 @@ class ThreadCpuClock {
   // production paths.
   virtual uint64_t captureCurrentThread() const = 0;
 
+  // Returns a stable identifier for the calling thread associated with `handle`, which must
+  // have just been returned by `captureCurrentThread()` on this same thread. Callers must use
+  // this identifier (not `handle`) to group turns belonging to the same thread, because on
+  // Windows each `DuplicateHandle()` call produces a distinct handle value.
+  //
+  // The default returns `handle`, matching POSIX pthread_t, Mach port names, and simple test
+  // fakes.
+  virtual uint64_t threadIdForCapture(uint64_t handle) const {
+    return handle;
+  }
+
   // Releases resources taken by `captureCurrentThread()`. Called on the owning thread when
   // the turn is unregistered; a no-op for clock implementations whose captures are plain
   // values.

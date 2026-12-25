@@ -158,6 +158,7 @@ class StandaloneLimitWatchdog final {
   // turn's own thread; the registration itself is a plain token.
   struct TurnToken {
     uint64_t epoch;
+    uint64_t threadId;
     uint64_t threadHandle;
   };
 
@@ -178,6 +179,7 @@ class StandaloneLimitWatchdog final {
 
  private:
   struct ActiveTurn {
+    uint64_t threadId;
     uint64_t threadHandle;
     StandaloneIsolateLimitState* state;
     uint64_t epoch;

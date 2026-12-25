@@ -650,6 +650,7 @@ StandaloneLimitWatchdog::TurnToken StandaloneLimitWatchdog::registerTurn(
     const void* invocation,
     kj::Maybe<kj::Duration> remainingCpu) {
   auto threadHandle = clock_->captureCurrentThread();
+  auto threadId = clock_->threadIdForCapture(threadHandle);
   // Read the thread's CPU time after capturing the handle so the deadline lives on the same
   // per-thread timeline the watchdog samples.
   auto now = clock_->currentThreadCpu();
@@ -657,12 +658,13 @@ StandaloneLimitWatchdog::TurnToken StandaloneLimitWatchdog::registerTurn(
 
   {
     auto entries = registry.lockExclusive();
-    entries->add(ActiveTurn{.threadHandle = threadHandle,
+    entries->add(ActiveTurn{.threadId = threadId,
+      .threadHandle = threadHandle,
       .state = &state,
       .epoch = epoch,
       .deadline = remainingCpu.map([&now](kj::Duration remaining) { return now + remaining; })});
   }
-  return TurnToken{.epoch = epoch, .threadHandle = threadHandle};
+  return TurnToken{.epoch = epoch, .threadId = threadId, .threadHandle = threadHandle};
 }
 
 void StandaloneLimitWatchdog::finishTurn(const TurnToken& token, kj::Duration turnDelta) {
@@ -679,7 +681,7 @@ void StandaloneLimitWatchdog::finishTurn(const TurnToken& token, kj::Duration tu
     uint64_t latestEpoch = 0;
     ActiveTurn* enclosing = nullptr;
     for (auto& entry: *entries) {
-      if (entry.threadHandle == token.threadHandle && entry.epoch > latestEpoch) {
+      if (entry.threadId == token.threadId && entry.epoch > latestEpoch) {
         latestEpoch = entry.epoch;
         enclosing = &entry;
       }
@@ -703,7 +705,7 @@ void StandaloneLimitWatchdog::pollOnce() {
   kj::HashSet<uint64_t> sampledThreads;
   for (uint i = entries->size(); i > 0; --i) {
     auto& entry = (*entries)[i - 1];
-    if (!sampledThreads.insert(entry.threadHandle)) continue;
+    if (!sampledThreads.insert(entry.threadId)) continue;
     KJ_IF_SOME(deadline, entry.deadline) {
       KJ_IF_SOME(cpuNow, clock_->readCapturedThread(entry.threadHandle)) {
         if (cpuNow >= deadline) {
